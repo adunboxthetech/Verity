@@ -245,6 +245,9 @@ class FactCheckerApp {
                 this.brandLogo.src = theme === 'dark' ? 'assets/logo.png' : 'assets/logo_black.png';
             };
         }
+        if (typeof mysticalEngine !== 'undefined' && typeof mysticalEngine.setTheme === 'function') {
+            mysticalEngine.setTheme(theme);
+        }
     }
 
     toggleTheme() {
@@ -629,8 +632,8 @@ class FactCheckerApp {
                     const msgDiv = document.createElement('div');
                     msgDiv.style.margin = '8px 0 12px';
                     msgDiv.style.padding = '8px 12px';
-                    msgDiv.style.backgroundColor = data.image_analysis_skipped_reason ? 'rgba(255,255,255,0.04)' : 'var(--warning-bg)';
-                    msgDiv.style.border = data.image_analysis_skipped_reason ? '1px solid var(--border)' : '1px solid var(--warning)';
+                    msgDiv.style.backgroundColor = data.image_analysis_skipped_reason ? 'var(--surface-subtle)' : 'var(--warning-bg)';
+                    msgDiv.style.border = data.image_analysis_skipped_reason ? '1px solid var(--glass-border)' : '1px solid var(--warning)';
                     msgDiv.style.borderRadius = '6px';
                     msgDiv.style.color = data.image_analysis_skipped_reason ? 'var(--muted)' : 'var(--warning)';
                     msgDiv.style.fontSize = '0.9rem';
@@ -1221,43 +1224,43 @@ class FactCheckerApp {
         const firstResult = results[0] && results[0].result ? results[0].result : {};
         const statusLabel = firstResult.status_label || this.getStatusLabel(firstResult.verdict);
         const verdictClass = this.getVerdictClass(firstResult.verdict || '');
-        const accent = verdictClass === 'true' ? '#34d399' : verdictClass === 'false' ? '#fb7185' : '#fbbf24';
+        const accent = verdictClass === 'true' ? '#34b887' : verdictClass === 'false' ? '#e56b63' : '#e39d42';
         const generated = new Date((data.timestamp || Date.now() / 1000) * 1000).toLocaleString();
 
         const bg = ctx.createLinearGradient(0, 0, width, height);
-        bg.addColorStop(0, '#07070a');
-        bg.addColorStop(0.55, '#151327');
-        bg.addColorStop(1, '#22124a');
+        bg.addColorStop(0, '#080807');
+        bg.addColorStop(0.55, '#15120d');
+        bg.addColorStop(1, '#261d11');
         ctx.fillStyle = bg;
         ctx.fillRect(0, 0, width, height);
 
-        ctx.fillStyle = 'rgba(129, 140, 248, 0.16)';
+        ctx.fillStyle = 'rgba(212, 178, 111, 0.16)';
         ctx.beginPath();
         ctx.arc(width * 0.18, height * 0.78, 360, 0, Math.PI * 2);
         ctx.fill();
-        ctx.fillStyle = 'rgba(52, 211, 153, 0.10)';
+        ctx.fillStyle = 'rgba(52, 184, 135, 0.08)';
         ctx.beginPath();
         ctx.arc(width * 0.88, height * 0.2, 280, 0, Math.PI * 2);
         ctx.fill();
 
-        this.drawRoundedRect(ctx, 64, 64, width - 128, height - 128, 34, 'rgba(255, 255, 255, 0.075)', 'rgba(255, 255, 255, 0.16)');
+        this.drawRoundedRect(ctx, 64, 64, width - 128, height - 128, 34, 'rgba(244, 240, 231, 0.055)', 'rgba(244, 240, 231, 0.14)');
 
-        ctx.fillStyle = '#f8fafc';
+        ctx.fillStyle = '#f6f1e6';
         ctx.font = '700 58px Outfit, Inter, sans-serif';
         ctx.fillText('Verity', 112, 150);
         ctx.font = '500 25px Inter, sans-serif';
-        ctx.fillStyle = '#cbd5e1';
+        ctx.fillStyle = '#c4b89f';
         ctx.fillText('Fact check', 112, 194);
 
         this.drawPill(ctx, statusLabel, 112, 245, accent);
         ctx.font = '700 30px Outfit, Inter, sans-serif';
-        ctx.fillStyle = '#f8fafc';
+        ctx.fillStyle = '#f6f1e6';
         ctx.fillText(`${firstResult.confidence || 'N/A'}% confidence`, 112, 350);
 
         let y = 410;
         if (allResults.length > 1) {
             ctx.font = '700 25px Inter, sans-serif';
-            ctx.fillStyle = '#e4e4e7';
+            ctx.fillStyle = '#e8e2d5';
             const visibleCopy = extraCount ? `${results.length} of ${allResults.length} claims summarized` : `${allResults.length} claims summarized`;
             ctx.fillText(visibleCopy, 112, y);
             y += 44;
@@ -1299,28 +1302,28 @@ class FactCheckerApp {
 
         if (extraCount > 0) {
             const calloutY = gridBottom + 28;
-            this.drawRoundedRect(ctx, 112, calloutY, width - 224, 62, 18, 'rgba(255, 255, 255, 0.07)', 'rgba(255, 255, 255, 0.14)');
+            this.drawRoundedRect(ctx, 112, calloutY, width - 224, 62, 18, 'rgba(244, 240, 231, 0.06)', 'rgba(244, 240, 231, 0.14)');
             ctx.font = '700 23px Inter, sans-serif';
-            ctx.fillStyle = '#f8fafc';
+            ctx.fillStyle = '#f6f1e6';
             ctx.fillText(`+${extraCount} more claims checked in Verity`, 140, calloutY + 39);
             ctx.font = '500 18px Inter, sans-serif';
-            ctx.fillStyle = '#a5b4fc';
+            ctx.fillStyle = '#d4b26f';
             ctx.textAlign = 'right';
             ctx.fillText('Open the full result for every source', width - 140, calloutY + 39);
             ctx.textAlign = 'left';
         }
 
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+        ctx.strokeStyle = 'rgba(244, 240, 231, 0.14)';
         ctx.beginPath();
         ctx.moveTo(112, footerY - 46);
         ctx.lineTo(width - 112, footerY - 46);
         ctx.stroke();
 
         ctx.font = '500 23px Inter, sans-serif';
-        ctx.fillStyle = '#a1a1aa';
+        ctx.fillStyle = '#9e978b';
         ctx.fillText(`Generated ${generated}`, 112, footerY);
         ctx.textAlign = 'right';
-        ctx.fillStyle = '#f8fafc';
+        ctx.fillStyle = '#f6f1e6';
         ctx.fillText('veritycheck.app', width - 112, footerY);
         ctx.textAlign = 'left';
 
@@ -1344,27 +1347,27 @@ class FactCheckerApp {
         const generated = new Date((data.timestamp || Date.now() / 1000) * 1000).toLocaleString();
 
         const bg = ctx.createLinearGradient(0, 0, width, height);
-        bg.addColorStop(0, '#111115');
-        bg.addColorStop(0.58, '#151721');
-        bg.addColorStop(1, '#182033');
+        bg.addColorStop(0, '#0f0e0c');
+        bg.addColorStop(0.58, '#171511');
+        bg.addColorStop(1, '#211c14');
         ctx.fillStyle = bg;
         ctx.fillRect(0, 0, width, height);
 
-        this.drawRoundedRect(ctx, 64, 64, width - 128, height - 128, 32, 'rgba(255, 255, 255, 0.055)', 'rgba(255, 255, 255, 0.14)');
+        this.drawRoundedRect(ctx, 64, 64, width - 128, height - 128, 32, 'rgba(244, 240, 231, 0.045)', 'rgba(244, 240, 231, 0.13)');
 
-        ctx.fillStyle = '#f8fafc';
+        ctx.fillStyle = '#f6f1e6';
         ctx.font = '800 64px Outfit, Inter, sans-serif';
         ctx.fillText('Verity', 112, 150);
         ctx.font = '600 25px Inter, sans-serif';
-        ctx.fillStyle = '#a1a1aa';
+        ctx.fillStyle = '#9e978b';
         ctx.fillText('Fact check', 112, 194);
 
         this.drawCompactCanvasPill(ctx, statusLabel, width - 112, 122, accent, 'right');
         ctx.font = '800 42px Outfit, Inter, sans-serif';
-        ctx.fillStyle = '#f8fafc';
+        ctx.fillStyle = '#f6f1e6';
         ctx.fillText(`${firstResult.confidence || 'N/A'}% confidence`, 112, 280);
         ctx.font = '700 24px Inter, sans-serif';
-        ctx.fillStyle = '#a1a1aa';
+        ctx.fillStyle = '#9e978b';
         ctx.fillText(`${extraCount ? `${results.length} of ` : ''}${allResults.length} claims summarized`, 112, 322);
 
         let chipX = 112;
@@ -1393,20 +1396,20 @@ class FactCheckerApp {
 
         if (extraCount > 0) {
             ctx.font = '700 22px Inter, sans-serif';
-            ctx.fillStyle = '#c4b5fd';
+            ctx.fillStyle = '#d4b26f';
             ctx.fillText(`+${extraCount} more claims checked in Verity`, 112, footerY - 44);
         }
 
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+        ctx.strokeStyle = 'rgba(244, 240, 231, 0.14)';
         ctx.beginPath();
         ctx.moveTo(112, footerY - 18);
         ctx.lineTo(width - 112, footerY - 18);
         ctx.stroke();
         ctx.font = '500 22px Inter, sans-serif';
-        ctx.fillStyle = '#a1a1aa';
+        ctx.fillStyle = '#9e978b';
         ctx.fillText(`Generated ${generated}`, 112, footerY + 24);
         ctx.textAlign = 'right';
-        ctx.fillStyle = '#f8fafc';
+        ctx.fillStyle = '#f6f1e6';
         ctx.fillText('veritycheck.app', width - 112, footerY + 24);
         ctx.textAlign = 'left';
         return canvas;
@@ -1427,33 +1430,33 @@ class FactCheckerApp {
         const accent = this.getShareCardStatusAccent(statusLabel);
         const generated = new Date((data.timestamp || Date.now() / 1000) * 1000).toLocaleString();
 
-        ctx.fillStyle = '#09090b';
+        ctx.fillStyle = '#080807';
         ctx.fillRect(0, 0, width, height);
         const halo = ctx.createRadialGradient(width * 0.7, 270, 0, width * 0.7, 270, 760);
-        halo.addColorStop(0, `${accent}44`);
-        halo.addColorStop(0.45, 'rgba(99, 102, 241, 0.20)');
-        halo.addColorStop(1, 'rgba(9, 9, 11, 0)');
+        halo.addColorStop(0, `${accent}3d`);
+        halo.addColorStop(0.45, 'rgba(212, 178, 111, 0.16)');
+        halo.addColorStop(1, 'rgba(8, 8, 7, 0)');
         ctx.fillStyle = halo;
         ctx.fillRect(0, 0, width, height);
 
-        ctx.fillStyle = '#f8fafc';
+        ctx.fillStyle = '#f6f1e6';
         ctx.font = '800 62px Outfit, Inter, sans-serif';
         ctx.fillText('Verity', 96, 132);
         ctx.font = '500 25px Inter, sans-serif';
-        ctx.fillStyle = '#cbd5e1';
+        ctx.fillStyle = '#c4b89f';
         ctx.fillText('Fact check', 96, 174);
 
-        this.drawRoundedRect(ctx, 96, 230, width - 192, 420, 34, 'rgba(255, 255, 255, 0.08)', 'rgba(255, 255, 255, 0.18)');
+        this.drawRoundedRect(ctx, 96, 230, width - 192, 420, 34, 'rgba(244, 240, 231, 0.065)', 'rgba(244, 240, 231, 0.16)');
         this.drawPill(ctx, statusLabel, 132, 272, accent);
         ctx.font = '800 42px Outfit, Inter, sans-serif';
-        ctx.fillStyle = '#f8fafc';
+        ctx.fillStyle = '#f6f1e6';
         this.wrapCanvasText(ctx, results[0] ? results[0].claim : 'No claim available', 132, 380, width - 264, 52, 3);
         ctx.font = '400 25px Inter, sans-serif';
-        ctx.fillStyle = '#d4d4d8';
+        ctx.fillStyle = '#d6cfc2';
         this.wrapCanvasText(ctx, firstResult.explanation || 'No explanation provided.', 132, 526, width - 264, 34, 3);
 
         ctx.font = '800 30px Outfit, Inter, sans-serif';
-        ctx.fillStyle = '#f8fafc';
+        ctx.fillStyle = '#f6f1e6';
         ctx.fillText(`${allResults.length} claims checked`, 96, 730);
 
         const list = results.slice(1);
@@ -1466,23 +1469,23 @@ class FactCheckerApp {
 
         if (extraCount > 0) {
             const calloutY = startY + list.length * (rowHeight + rowGap) + 12;
-            this.drawRoundedRect(ctx, 96, calloutY, width - 192, 58, 18, 'rgba(255, 255, 255, 0.07)', 'rgba(255, 255, 255, 0.14)');
+            this.drawRoundedRect(ctx, 96, calloutY, width - 192, 58, 18, 'rgba(244, 240, 231, 0.06)', 'rgba(244, 240, 231, 0.14)');
             ctx.font = '700 22px Inter, sans-serif';
-            ctx.fillStyle = '#f8fafc';
+            ctx.fillStyle = '#f6f1e6';
             ctx.fillText(`+${extraCount} more claims in the full result`, 124, calloutY + 37);
         }
 
         const footerY = height - 118;
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+        ctx.strokeStyle = 'rgba(244, 240, 231, 0.14)';
         ctx.beginPath();
         ctx.moveTo(96, footerY - 18);
         ctx.lineTo(width - 96, footerY - 18);
         ctx.stroke();
         ctx.font = '500 22px Inter, sans-serif';
-        ctx.fillStyle = '#a1a1aa';
+        ctx.fillStyle = '#9e978b';
         ctx.fillText(`Generated ${generated}`, 96, footerY + 24);
         ctx.textAlign = 'right';
-        ctx.fillStyle = '#f8fafc';
+        ctx.fillStyle = '#f6f1e6';
         ctx.fillText('veritycheck.app', width - 96, footerY + 24);
         ctx.textAlign = 'left';
         return canvas;
@@ -1546,7 +1549,7 @@ class FactCheckerApp {
         const claimLines = compact ? 2 : 3;
         const explanationLines = compact ? 2 : 3;
 
-        this.drawRoundedRect(ctx, x, y, width, height, 22, 'rgba(15, 15, 24, 0.68)', 'rgba(255, 255, 255, 0.12)');
+        this.drawRoundedRect(ctx, x, y, width, height, 22, 'rgba(14, 12, 10, 0.72)', 'rgba(244, 240, 231, 0.12)');
 
         ctx.fillStyle = `${claimAccent}22`;
         ctx.beginPath();
@@ -1566,18 +1569,18 @@ class FactCheckerApp {
 
         let textY = y + 84;
         ctx.font = compact ? '700 23px Outfit, Inter, sans-serif' : '700 25px Outfit, Inter, sans-serif';
-        ctx.fillStyle = '#f8fafc';
+        ctx.fillStyle = '#f6f1e6';
         textY = this.wrapCanvasText(ctx, item.claim || 'Unknown claim', x + 24, textY, width - 48, compact ? 29 : 32, claimLines);
         textY += compact ? 10 : 14;
 
         ctx.font = compact ? '400 18px Inter, sans-serif' : '400 20px Inter, sans-serif';
-        ctx.fillStyle = '#d4d4d8';
+        ctx.fillStyle = '#d6cfc2';
         textY = this.wrapCanvasText(ctx, result.explanation || 'No explanation provided.', x + 24, textY, width - 48, compact ? 24 : 27, explanationLines);
 
         const sources = this.getShareCardClaimSources(result);
         if (sources.length && textY < y + height - 28) {
             ctx.font = '700 16px Inter, sans-serif';
-            ctx.fillStyle = '#a5b4fc';
+            ctx.fillStyle = '#d4b26f';
             this.wrapCanvasText(ctx, `Sources: ${sources.slice(0, 2).join(' | ')}`, x + 24, y + height - 28, width - 48, 20, 1);
         }
     }
@@ -1586,7 +1589,7 @@ class FactCheckerApp {
         const result = item && item.result ? item.result : {};
         const claimStatus = result.status_label || this.getStatusLabel(result.verdict);
         const accent = this.getShareCardStatusAccent(claimStatus || result.verdict);
-        this.drawRoundedRect(ctx, x, y, width, height, 18, 'rgba(255, 255, 255, 0.065)', 'rgba(255, 255, 255, 0.12)');
+        this.drawRoundedRect(ctx, x, y, width, height, 18, 'rgba(244, 240, 231, 0.055)', 'rgba(244, 240, 231, 0.11)');
 
         ctx.fillStyle = `${accent}22`;
         ctx.beginPath();
@@ -1599,11 +1602,11 @@ class FactCheckerApp {
         ctx.textAlign = 'left';
 
         ctx.font = '700 24px Outfit, Inter, sans-serif';
-        ctx.fillStyle = '#f8fafc';
+        ctx.fillStyle = '#f6f1e6';
         this.wrapCanvasText(ctx, item.claim || 'Unknown claim', x + 72, y + 40, width - 330, 30, 2);
 
         ctx.font = '500 18px Inter, sans-serif';
-        ctx.fillStyle = '#cbd5e1';
+        ctx.fillStyle = '#c4b89f';
         this.wrapCanvasText(ctx, result.explanation || 'No explanation provided.', x + 72, y + height - 26, width - 330, 22, 1);
 
         ctx.font = '800 17px Inter, sans-serif';
@@ -1619,7 +1622,7 @@ class FactCheckerApp {
         const result = item && item.result ? item.result : {};
         const claimStatus = result.status_label || this.getStatusLabel(result.verdict);
         const accent = this.getShareCardStatusAccent(claimStatus || result.verdict);
-        this.drawRoundedRect(ctx, x, y, width, height, 18, 'rgba(255, 255, 255, 0.065)', 'rgba(255, 255, 255, 0.12)');
+        this.drawRoundedRect(ctx, x, y, width, height, 18, 'rgba(244, 240, 231, 0.055)', 'rgba(244, 240, 231, 0.11)');
 
         ctx.fillStyle = `${accent}22`;
         ctx.beginPath();
@@ -1632,7 +1635,7 @@ class FactCheckerApp {
         ctx.textAlign = 'left';
 
         ctx.font = '800 22px Outfit, Inter, sans-serif';
-        ctx.fillStyle = '#f8fafc';
+        ctx.fillStyle = '#f6f1e6';
         this.wrapCanvasText(ctx, item.claim || 'Unknown claim', x + 72, y + 34, width - 330, 27, 2);
 
         ctx.font = '700 18px Inter, sans-serif';
@@ -1666,18 +1669,18 @@ class FactCheckerApp {
 
     getShareCardStatusAccent(label) {
         const normalized = String(label || '').toLowerCase();
-        if (normalized.includes('verified') || normalized === 'true') return '#34d399';
-        if (normalized.includes('misleading') || normalized === 'false') return '#fb7185';
-        if (normalized.includes('partly')) return '#38bdf8';
-        if (normalized.includes('unverifiable')) return '#a1a1aa';
-        return '#fbbf24';
+        if (normalized.includes('verified') || normalized === 'true') return '#34b887';
+        if (normalized.includes('misleading') || normalized === 'false') return '#e56b63';
+        if (normalized.includes('partly')) return '#7db2cf';
+        if (normalized.includes('unverifiable')) return '#9e978b';
+        return '#e39d42';
     }
 
     drawShareCardStatChip(ctx, text, x, y, accent) {
         ctx.font = '700 19px Inter, sans-serif';
         const paddingX = 18;
         const chipWidth = this.measureShareCardStatChip(ctx, text);
-        this.drawRoundedRect(ctx, x, y - 24, chipWidth, 36, 18, 'rgba(255, 255, 255, 0.075)', `${accent}80`);
+        this.drawRoundedRect(ctx, x, y - 24, chipWidth, 36, 18, 'rgba(244, 240, 231, 0.065)', `${accent}80`);
         ctx.fillStyle = accent;
         ctx.fillText(text, x + paddingX, y);
         return x + chipWidth + 12;
@@ -1841,6 +1844,9 @@ class MysticalEngine {
             uniform vec2 iResolution;
             uniform float intensity;
             uniform float loadingState;
+            uniform vec3 uCol1;
+            uniform vec3 uCol2;
+            uniform vec3 uCol3;
 
             // Noise functions
             vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
@@ -1889,13 +1895,9 @@ class MysticalEngine {
                 float n = n1 * 0.5 + n2 * 0.25 + n3 * 0.125;
                 n = n * 0.5 + 0.5; // map to 0-1
 
-                // Colors (Deep mystical purple/blue/cyan to ethereal white)
-                vec3 col1 = vec3(0.28, 0.3, 0.84); // Indigo
-                vec3 col2 = vec3(0.46, 0.23, 0.86); // Purple
-                vec3 col3 = vec3(0.85, 0.95, 1.0);  // Ethereal White/Cyan
-
-                vec3 finalCol = mix(col1, col2, smoothstep(0.2, 0.8, n));
-                finalCol = mix(finalCol, col3, smoothstep(0.5, 1.0, n) * (0.5 + intensity * 0.5));
+                // Theme-aware palette: Obsidian/Bronze/Champagne (dark) or Limestone/Brass/Alabaster (light)
+                vec3 finalCol = mix(uCol1, uCol2, smoothstep(0.2, 0.8, n));
+                finalCol = mix(finalCol, uCol3, smoothstep(0.52, 1.0, n) * (0.48 + intensity * 0.45));
 
                 // Ambient mask: dense at bottom, fading up
                 float ambientMask = smoothstep(0.8, 0.0, fragCoord.y/iResolution.y);
@@ -1916,11 +1918,17 @@ class MysticalEngine {
             }
         `;
 
+        const initialTheme = document.documentElement.getAttribute('data-theme') || 'dark';
+        const palette = this.getThemePalette(initialTheme);
+
         this.uniforms = {
             iTime: { value: 0 },
             iResolution: { value: new THREE.Vector2() },
             intensity: { value: 0.2 },
-            loadingState: { value: 0.0 }
+            loadingState: { value: 0.0 },
+            uCol1: { value: new THREE.Vector3(...palette.col1) },
+            uCol2: { value: new THREE.Vector3(...palette.col2) },
+            uCol3: { value: new THREE.Vector3(...palette.col3) }
         };
 
         const geometry = new THREE.PlaneGeometry(2, 2);
@@ -1950,6 +1958,60 @@ class MysticalEngine {
         requestAnimationFrame(() => this.animateWebGL());
         this.uniforms.iTime.value = this.clock.getElapsedTime();
         this.renderer.render(this.scene, this.camera);
+    }
+
+    getThemePalette(theme) {
+        if (theme === 'light') {
+            // Archival limestone, brushed champagne, sunlit alabaster (for multiply blend over #f8f6f1)
+            return {
+                col1: [0.84, 0.78, 0.67],
+                col2: [0.82, 0.69, 0.45],
+                col3: [0.96, 0.90, 0.76]
+            };
+        }
+        // Velvety midnight slate, burnished antique bronze, luminous champagne-ivory light
+        return {
+            col1: [0.11, 0.14, 0.19],
+            col2: [0.50, 0.36, 0.16],
+            col3: [0.95, 0.87, 0.68]
+        };
+    }
+
+    setTheme(theme) {
+        if (!this.uniforms || !this.uniforms.uCol1) return;
+        const target = this.getThemePalette(theme);
+        if (this.themeTween) {
+            cancelAnimationFrame(this.themeTween);
+            this.themeTween = null;
+        }
+        const lerpVec = (vec, arr, t) => {
+            vec.x += (arr[0] - vec.x) * t;
+            vec.y += (arr[1] - vec.y) * t;
+            vec.z += (arr[2] - vec.z) * t;
+        };
+        const isClose = (vec, arr) => (
+            Math.abs(vec.x - arr[0]) < 0.004 &&
+            Math.abs(vec.y - arr[1]) < 0.004 &&
+            Math.abs(vec.z - arr[2]) < 0.004
+        );
+        const step = () => {
+            lerpVec(this.uniforms.uCol1.value, target.col1, 0.08);
+            lerpVec(this.uniforms.uCol2.value, target.col2, 0.08);
+            lerpVec(this.uniforms.uCol3.value, target.col3, 0.08);
+            if (
+                isClose(this.uniforms.uCol1.value, target.col1) &&
+                isClose(this.uniforms.uCol2.value, target.col2) &&
+                isClose(this.uniforms.uCol3.value, target.col3)
+            ) {
+                this.uniforms.uCol1.value.set(...target.col1);
+                this.uniforms.uCol2.value.set(...target.col2);
+                this.uniforms.uCol3.value.set(...target.col3);
+                this.themeTween = null;
+                return;
+            }
+            this.themeTween = requestAnimationFrame(step);
+        };
+        step();
     }
 
     setCloudIntensity(high) {

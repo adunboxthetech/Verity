@@ -4030,7 +4030,10 @@ def _extract_image_claims_multilingual(
     url = f"{GEMINI_URL_BASE}/{model}:generateContent"
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}, image_part]}],
-        "generationConfig": {"response_mime_type": "application/json"},
+        "generationConfig": {
+            "response_mime_type": "application/json",
+            "temperature": 0,
+        },
     }
     headers = {
         "x-goog-api-key": gemini_key,
@@ -4659,7 +4662,10 @@ def _call_gemini_fast_json(
     url = f"{GEMINI_URL_BASE}/{model}:generateContent"
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"response_mime_type": "application/json"},
+        "generationConfig": {
+            "response_mime_type": "application/json",
+            "temperature": 0,
+        },
     }
     headers = {
         "x-goog-api-key": gemini_key,
@@ -4815,6 +4821,7 @@ def _evaluate_claim_with_decision2(
     evidence_items: List[Dict[str, Any]],
     is_time_sensitive: bool,
     is_local: bool,
+    original_text: str = "",
 ) -> Optional[Dict[str, Any]]:
     now_utc = (
         datetime.datetime.now(datetime.timezone.utc)
@@ -4831,11 +4838,13 @@ def _evaluate_claim_with_decision2(
         }
         for item in evidence_items[:6]
     ]
+    orig_line = f"Original untranslated text: {original_text}\n" if original_text else ""
     input_text = (
         f"Current UTC time: {now_utc}\n"
         f"Time-sensitive claim: {is_time_sensitive}\n"
         f"Local/regional claim: {is_local}\n"
-        f"Claim: {claim}\n\n"
+        f"Claim: {claim}\n"
+        f"{orig_line}\n"
         f"Retrieved evidence:\n{json.dumps(compact_evidence, ensure_ascii=False)}"
     )
     questions = {
@@ -4845,6 +4854,8 @@ def _evaluate_claim_with_decision2(
                 "Based ONLY on the retrieved evidence, determine the verdict. "
                 "Evidence may be in English or another language (e.g. Bengali, Hindi, Arabic, etc.) — "
                 "compare meaning faithfully across languages, and never treat a language mismatch alone as insufficient evidence. "
+                "Do NOT penalize minor translation nuances or idiomatic headline phrasing (e.g. 'feast' vs 'picnic') when the underlying event is accurate; "
+                "choose PARTIALLY_TRUE only for substantive factual errors (wrong numbers, dates, locations, entities, or materially misleading core assertions). "
                 "CRITICAL: Absence of global or major-media coverage is NEVER FALSE. "
                 "Mark FALSE only when credible evidence directly contradicts the claim. "
                 "For local or regional news, established regional newspapers, wire services, "
@@ -4855,9 +4866,9 @@ def _evaluate_claim_with_decision2(
                 "choose INSUFFICIENT_EVIDENCE."
             ),
             "criteria": {
-                "TRUE": "Credible evidence directly confirms the claim.",
+                "TRUE": "Credible evidence directly confirms the core facts of the claim.",
                 "FALSE": "Credible evidence directly contradicts or refutes the claim.",
-                "PARTIALLY_TRUE": "Core claim is partly confirmed but contains inaccurate details, numbers, dates, or framing.",
+                "PARTIALLY_TRUE": "Core claim is partly confirmed but has a substantive factual error (wrong number, date, location, entity, or materially misleading claim).",
                 "INSUFFICIENT_EVIDENCE": "Evidence is missing, stale, indirect, or uncorroborated — cannot confirm or refute yet.",
                 "UNVERIFIABLE": "The claim is an opinion, prediction, or cannot be checked with public sources.",
             },
@@ -5079,9 +5090,16 @@ def explain_single_claim_fast(
         if isinstance(item, dict)
     ]
     note_line = f"Safety note: {policy_note}\n" if policy_note else ""
+    verdict_guidance = (
+        "IMPORTANT: Clearly state BOTH what the evidence confirms AND the exact detail, "
+        "wording, number, date, or framing in the claim that is inaccurate, unsupported, or exaggerated.\n"
+        if verdict == "PARTIALLY TRUE"
+        else ""
+    )
     prompt = (
         f"Verdict is already determined as: {verdict} (sensitivity: {sensitivity}).\n"
         f"{note_line}"
+        f"{verdict_guidance}"
         "Write 1-2 concise, neutral sentences explaining why based ONLY on the evidence below. "
         "Cite source domains/hosts that appear in the evidence. "
         "Do NOT contradict the verdict, do NOT invent URLs, and never mention knowledge cutoffs or training data.\n"
@@ -5090,6 +5108,9 @@ def explain_single_claim_fast(
         f"Evidence: {json.dumps(compact, ensure_ascii=False)}"
     )
     parsed = _call_groq_fast_json(prompt, reasoning_effort="low", timeout=8.0)
+    if not (parsed and isinstance(parsed.get("explanation"), str) and parsed["explanation"].strip()):
+        # Fall back to non-grounded Gemini Flash-Lite when Groq hits free-tier RPD/RPM limits.
+        parsed = _call_gemini_fast_json(prompt, timeout=8.0)
     if parsed and isinstance(parsed.get("explanation"), str) and parsed["explanation"].strip():
         return _clean_text(parsed["explanation"])
     return _build_fallback_explanation(
@@ -5185,9 +5206,12 @@ def _verify_single_claim_fast(
         p for s in raw_evidence for p in [_public_evidence_item(s)] if p
     ]
 
+    original_text = next(
+        (eq for eq in query_extras if eq and _has_non_english_script(eq)), ""
+    )
     t_dec = time.perf_counter()
     decision = _evaluate_claim_with_decision2(
-        claim, public_evidence, is_time_sensitive, is_local
+        claim, public_evidence, is_time_sensitive, is_local, original_text=original_text
     )
     used_news_upgrade = False
     # Narrow auto-upgrade for fresh/breaking/local misses: catches ~5-min-old articles
@@ -5216,7 +5240,7 @@ def _verify_single_claim_fast(
                 p for s in raw_evidence for p in [_public_evidence_item(s)] if p
             ]
             re_decision = _evaluate_claim_with_decision2(
-                claim, public_evidence, is_time_sensitive, is_local
+                claim, public_evidence, is_time_sensitive, is_local, original_text=original_text
             )
             if re_decision is not None:
                 decision = re_decision

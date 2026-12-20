@@ -531,6 +531,15 @@ def _enrich_fact_check_results(
             for public_item in [_public_evidence_item(source)]
             if public_item
         ]
+        if not public_evidence and isinstance(result.get("evidence"), list):
+            # Preserve previously gathered public evidence (RSS publisher host,
+            # snippets, freshness metadata) when no replacement map entry exists.
+            public_evidence = [
+                existing_item
+                for existing_item in result["evidence"]
+                if isinstance(existing_item, dict)
+                and _normalize_source_url(str(existing_item.get("url") or ""))
+            ]
         if not public_evidence:
             public_evidence = _evidence_items_from_sources(
                 result.get("sources", []), claim_domain
@@ -4151,6 +4160,28 @@ def _search_google_news_rss(
         return []
 
 
+def _clean_text_preserve_lines(text: str) -> str:
+    """Normalize whitespace per line while keeping line boundaries for routing."""
+    normalized = unicodedata.normalize("NFKC", text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [" ".join(line.split()) for line in normalized.split("\n")]
+    return "\n".join(line for line in lines if line)
+
+
+def _unwrap_bing_news_rss_url(url: str) -> str:
+    """Decode Bing News RSS /news/apiclick.aspx redirect links to their target URL."""
+    if not url:
+        return ""
+    try:
+        parsed = urlparse(url)
+        if "bing.com" in parsed.netloc.lower() and parsed.path.lower().startswith("/news/apiclick"):
+            target = parse_qs(parsed.query).get("url", [""])[0]
+            if re.match(r"^https?://", target, flags=re.I):
+                return target
+    except Exception:
+        return _unwrap_bing_url(url)
+    return _unwrap_bing_url(url)
+
+
 def _search_bing_news_rss(
     query: str,
     max_results: int = 4,
@@ -4185,7 +4216,7 @@ def _search_bing_news_rss(
         items: List[Dict[str, str]] = []
         for node in root.findall("./channel/item")[: max_results * 2]:
             raw_link = node.findtext("link", "")
-            link = _normalize_source_url(_unwrap_bing_url(raw_link))
+            link = _normalize_source_url(_unwrap_bing_news_rss_url(raw_link))
             title = _clean_text(htmllib.unescape(node.findtext("title", "")))
             if not link or not title:
                 continue
@@ -4377,9 +4408,47 @@ def _call_groq_fast_json(
         return None
 
 
+def _call_gemini_fast_json(
+    prompt: str,
+    timeout: float = 12.0,
+) -> Optional[Dict[str, Any]]:
+    """Non-grounded Gemini Flash-Lite JSON helper for Gemini-only setups."""
+    gemini_key = _resolve_gemini_api_key()
+    if not gemini_key:
+        return None
+    model = GEMINI_FALLBACK_MODELS[0] if GEMINI_FALLBACK_MODELS else GEMINI_PRIMARY_MODEL
+    url = f"{GEMINI_URL_BASE}/{model}:generateContent"
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"response_mime_type": "application/json"},
+    }
+    headers = {
+        "x-goog-api-key": gemini_key,
+        "Content-Type": "application/json",
+    }
+    try:
+        resp = _get_http_session().post(
+            url,
+            json=payload,
+            headers=headers,
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            return None
+        candidates = resp.json().get("candidates", [])
+        if not candidates or not isinstance(candidates[0], dict):
+            return None
+        parts = candidates[0].get("content", {}).get("parts", [])
+        text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+        parsed = _try_parse_json_block(text)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
 def _split_claims_fast(text: str, max_claims: int = MAX_CLAIMS) -> List[str]:
-    """Split nuanced/multi-claim text via Qwen 3.8 27B (~250-350ms), falling back to gpt-oss-20b."""
-    clipped = _truncate(_clean_text(text), 6000)
+    """Split nuanced/multi-claim text via Groq (Qwen/gpt-oss-20b) or Gemini Flash-Lite."""
+    clipped = _truncate(_clean_text_preserve_lines(text), 6000)
     if not clipped:
         return []
     prompt = (
@@ -4390,36 +4459,41 @@ def _split_claims_fast(text: str, max_claims: int = MAX_CLAIMS) -> List[str]:
         'Return ONLY JSON: {"claims": ["..."]}. If there are no verifiable claims, return {"claims": []}.\n\n'
         f"Text: {clipped}"
     )
-    # Qwen 3.8 27B is ~2.5-3.7x faster than gpt-oss-20b for atomic claim splitting.
-    parsed = _call_groq_fast_json(
-        prompt,
-        reasoning_effort=None,
-        timeout=8.0,
-        model=GROQ_VISION_MODEL,
-        reasoning_format="hidden",
-    )
+    parsed: Optional[Dict[str, Any]] = None
+    if _resolve_groq_api_key():
+        # Qwen 3.8 27B is ~2.5-3.7x faster than gpt-oss-20b for atomic claim splitting.
+        parsed = _call_groq_fast_json(
+            prompt,
+            reasoning_effort=None,
+            timeout=8.0,
+            model=GROQ_VISION_MODEL,
+            reasoning_format="hidden",
+        )
+        if not (isinstance(parsed, dict) and isinstance(parsed.get("claims"), list)):
+            parsed = _call_groq_fast_json(prompt, reasoning_effort=None, timeout=12.0)
     if not (isinstance(parsed, dict) and isinstance(parsed.get("claims"), list)):
-        parsed = _call_groq_fast_json(prompt, reasoning_effort=None, timeout=12.0)
+        parsed = _call_gemini_fast_json(prompt, timeout=12.0)
     if isinstance(parsed, dict) and isinstance(parsed.get("claims"), list):
+        # Preserve a valid empty list when the splitter detects no factual claims.
         claims = [_clean_text(str(c)) for c in parsed["claims"] if _clean_text(str(c))]
-        if claims:
-            return _dedupe(claims)[:max_claims]
-    return [_truncate(clipped, 400)]
+        return _dedupe(claims)[:max_claims]
+    return [_truncate(_clean_text(clipped), 400)]
 
 
 def _extract_claims_for_fast_path(
     text: str, max_claims: int = MAX_CLAIMS
 ) -> Tuple[List[str], bool]:
     """Return (claims, skipped_split). Short simple claims skip both router and splitter."""
-    cleaned = _clean_text(text)
+    structured = _clean_text_preserve_lines(text)
+    cleaned = _clean_text(structured)
     if not cleaned:
         return [], True
-    if _looks_obviously_single_claim(cleaned):
+    if _looks_obviously_single_claim(structured):
         return [cleaned], True
 
     # Obviously multi-claim inputs go straight to the fast splitter (saves ~260ms).
-    if _looks_obviously_multi_claim(text):
-        claims = _split_claims_fast(cleaned, max_claims=max_claims)
+    if _looks_obviously_multi_claim(structured):
+        claims = _split_claims_fast(structured, max_claims=max_claims)
         return claims, False
 
     # Ambiguous middle ground: fast ~260ms Decision 2 check before splitting.
@@ -4779,15 +4853,20 @@ def explain_single_claim_fast(
     )
 
 
+MAX_EXPLAIN_CLAIMS = MAX_CLAIMS + MAX_IMAGES_TO_ANALYZE * MAX_IMAGE_CLAIMS
+
+
 def explain_claims_batch(claims_payload: Any) -> Tuple[Dict[str, Any], int]:
     """Second step of progressive UI: generate Groq low explanations without extra searches."""
     if not isinstance(claims_payload, list) or not claims_payload:
         return {"error": "Provide a non-empty claims list."}, 400
     t0 = time.perf_counter()
-    items = claims_payload[:MAX_CLAIMS]
+    items = claims_payload[:MAX_EXPLAIN_CLAIMS]
 
     def _run_one(entry: Dict[str, Any]) -> Dict[str, str]:
-        claim = _truncate(_clean_text(str(entry.get("claim") or "")), 500)
+        # Preserve original claim identity for browser matching; clip only model input.
+        raw_claim = _clean_text(str(entry.get("claim") or ""))
+        model_claim = _truncate(raw_claim, 500)
         verdict = _normalize_decision_verdict(entry.get("verdict") or "")
         sensitivity = str(entry.get("sensitivity") or "medium").lower()
         if sensitivity not in {"low", "medium", "high"}:
@@ -4802,7 +4881,7 @@ def explain_claims_batch(claims_payload: Any) -> Tuple[Dict[str, Any], int]:
             if isinstance(ev, dict) and _normalize_source_url(str(ev.get("url") or ""))
         ]
         explanation = explain_single_claim_fast(
-            claim=claim,
+            claim=model_claim,
             verdict=verdict,
             evidence_items=evidence,
             sensitivity=sensitivity,
@@ -4810,13 +4889,13 @@ def explain_claims_batch(claims_payload: Any) -> Tuple[Dict[str, Any], int]:
             is_local=is_local,
             policy_note=policy_note,
         )
-        return {"claim": claim, "explanation": explanation}
+        return {"claim": raw_claim, "explanation": explanation}
 
     valid_entries = [entry for entry in items if isinstance(entry, dict) and entry.get("claim")]
     if not valid_entries:
         return {"error": "No valid claims provided."}, 400
 
-    with ThreadPoolExecutor(max_workers=min(6, len(valid_entries))) as executor:
+    with ThreadPoolExecutor(max_workers=min(8, len(valid_entries))) as executor:
         explanations = list(executor.map(_run_one, valid_entries))
 
     return {
@@ -5011,7 +5090,8 @@ def _should_use_fast_pipeline() -> bool:
 def fact_check_text_input(
     text: str, fast_mode: bool = False
 ) -> Tuple[Dict[str, Any], int]:
-    text = _clean_text(text)
+    structured_text = _clean_text_preserve_lines(text)
+    text = _clean_text(structured_text)
     if not text:
         return {"error": "No text provided"}, 400
     if len(text) > MAX_TEXT_INPUT_CHARS:
@@ -5029,7 +5109,7 @@ def fact_check_text_input(
     timings_ms: Optional[Dict[str, Any]] = None
     if isinstance(checker, FactChecker) and _should_use_fast_pipeline():
         pipeline = _run_fast_text_pipeline(
-            text, input_type="text", fast_mode=fast_mode
+            structured_text, input_type="text", fast_mode=fast_mode
         )
         results = pipeline["results"]
         timings_ms = pipeline["timings_ms"]
@@ -5426,9 +5506,10 @@ def _build_extension_context(payload: Dict[str, Any], text: str) -> str:
 def fact_check_extension_post_input(
     payload: Dict[str, Any]
 ) -> Tuple[Dict[str, Any], int]:
-    text = _clean_text(str(payload.get("text") or ""))
-    if len(text) > MAX_EXTENSION_TEXT_CHARS:
-        text = _truncate(text, MAX_EXTENSION_TEXT_CHARS)
+    raw_text = _clean_text_preserve_lines(str(payload.get("text") or ""))
+    if len(raw_text) > MAX_EXTENSION_TEXT_CHARS:
+        raw_text = _truncate(raw_text, MAX_EXTENSION_TEXT_CHARS)
+    text = _clean_text(raw_text)
     image_urls = _clean_extension_image_urls(payload.get("image_urls"))
     image_url = _normalize_source_url(str(payload.get("image_url") or ""))
     if image_url and not is_valid_url(image_url):
@@ -5476,7 +5557,7 @@ def fact_check_extension_post_input(
             )
             results.extend(
                 _run_fast_text_pipeline(
-                    text,
+                    raw_text,
                     input_type="extension",
                     fast_mode=False,
                     seed_evidence=seed_ext,

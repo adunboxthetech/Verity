@@ -232,6 +232,117 @@ class FastPipelineTests(unittest.TestCase):
         mock_dec.assert_not_called()
         mock_split.assert_called_once()
 
+    def test_bing_news_rss_unwraps_apiclick_destinations(self):
+        xml = """<?xml version="1.0" encoding="utf-8"?>
+        <rss version="2.0" xmlns:News="http://www.bing.com/schema/news">
+          <channel>
+            <item>
+              <title>First story</title>
+              <link>https://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;url=https%3A%2F%2Fwww.nasa.gov%2Ffirst</link>
+              <description>First snippet.</description>
+            </item>
+            <item>
+              <title>Second story</title>
+              <link>https://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;url=https%3A%2F%2Fwww.esa.int%2Fsecond</link>
+              <description>Second snippet.</description>
+            </item>
+          </channel>
+        </rss>"""
+        fake_resp = MagicMock(status_code=200, text=xml)
+        fake_session = MagicMock()
+        fake_session.get.return_value = fake_resp
+        with patch("api.core._get_http_session", return_value=fake_session):
+            items = core._search_bing_news_rss("NASA space update", max_results=4)
+        ranked = core._score_and_tag_evidence(items, "NASA space update")
+        self.assertEqual(
+            {item["url"] for item in ranked},
+            {"https://www.nasa.gov/first", "https://www.esa.int/second"},
+        )
+
+    def test_split_claims_fast_falls_back_to_gemini_without_groq_key(self):
+        with (
+            patch("api.core._resolve_groq_api_key", return_value=""),
+            patch("api.core._call_groq_fast_json") as mock_groq,
+            patch(
+                "api.core._call_gemini_fast_json",
+                return_value={"claims": ["Paris is in France.", "Berlin is in Germany."]},
+            ) as mock_gem,
+        ):
+            claims = core._split_claims_fast("Paris is in France.\nBerlin is in Germany.")
+        self.assertEqual(claims, ["Paris is in France.", "Berlin is in Germany."])
+        mock_groq.assert_not_called()
+        mock_gem.assert_called_once()
+
+    def test_split_claims_fast_preserves_valid_empty_list(self):
+        with (
+            patch("api.core._resolve_groq_api_key", return_value="groq-key"),
+            patch("api.core._call_groq_fast_json", return_value={"claims": []}),
+        ):
+            claims = core._split_claims_fast("Hello, how are you?")
+        self.assertEqual(claims, [])
+
+    def test_extract_claims_preserves_newlines_during_routing(self):
+        text = "Paris is in France\nBerlin is in Germany"
+        with patch(
+            "api.core._split_claims_fast",
+            return_value=["Paris is in France", "Berlin is in Germany"],
+        ) as mock_split:
+            claims, skipped = core._extract_claims_for_fast_path(text)
+        self.assertFalse(skipped)
+        self.assertEqual(claims, ["Paris is in France", "Berlin is in Germany"])
+        mock_split.assert_called_once()
+
+    def test_explain_claims_batch_keeps_all_combined_claims_and_full_identity(self):
+        long_claim = "Claim text " + ("word " * 120)
+        payload = [{"claim": long_claim, "verdict": "TRUE", "evidence": []}] + [
+            {"claim": f"Claim {i}", "verdict": "TRUE", "evidence": []}
+            for i in range(1, 7)
+        ]
+        seen_inputs = []
+
+        def fake_explain(claim, **kwargs):
+            seen_inputs.append(claim)
+            return "Explained."
+
+        with patch("api.core.explain_single_claim_fast", side_effect=fake_explain):
+            body, status = core.explain_claims_batch(payload)
+
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["explanations"]), 7)
+        self.assertEqual(body["explanations"][0]["claim"], core._clean_text(long_claim))
+        self.assertLessEqual(len(seen_inputs[0]), 501)
+
+    def test_enrich_preserves_existing_public_evidence_when_map_misses(self):
+        existing = [
+            {
+                "url": "https://news.google.com/rss/articles/xyz",
+                "host": "thehindu.com",
+                "title": "Local report",
+                "snippet": "Detailed snippet kept intact.",
+                "tier": "reputable",
+                "authority_score": 64,
+                "notes": "Reputable reporting source.",
+                "published_at": "2026-12-20T12:00:00+00:00",
+            }
+        ]
+        results = [
+            {
+                "claim": "Existing fast-checked claim",
+                "result": {
+                    "verdict": "TRUE",
+                    "confidence": 92,
+                    "explanation": "Supported.",
+                    "sources": ["https://news.google.com/rss/articles/xyz"],
+                    "evidence": existing,
+                },
+            }
+        ]
+        enriched = core._enrich_fact_check_results(results, {})
+        ev = enriched[0]["result"]["evidence"]
+        self.assertEqual(ev[0]["host"], "thehindu.com")
+        self.assertEqual(ev[0]["snippet"], "Detailed snippet kept intact.")
+        self.assertEqual(ev[0]["published_at"], "2026-12-20T12:00:00+00:00")
+
 
 if __name__ == "__main__":
     unittest.main()

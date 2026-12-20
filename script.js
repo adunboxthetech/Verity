@@ -386,34 +386,73 @@ class FactCheckerApp {
                 const freshText = updateMap.get(key);
                 if (freshText) {
                     item.result.explanation = freshText;
+                } else if (item.result.explanation_pending) {
+                    item.result.explanation = this.buildFallbackExplanation(item);
                 }
                 item.result.explanation_pending = false;
             });
             data.explanations_pending = false;
 
+            const fallbackMap = new Map(
+                resultItems
+                    .filter(item => item && item.claim && item.result)
+                    .map(item => [this.normalizeClaimKey(item.claim), item.result.explanation || ''])
+            );
             const cards = this.resultsContainer.querySelectorAll('.claim-result[data-claim-key]');
             cards.forEach((card) => {
                 const key = card.getAttribute('data-claim-key') || '';
                 const expNode = card.querySelector('.explanation-text');
                 if (!expNode) return;
-                const freshText = updateMap.get(key);
-                if (freshText) {
-                    expNode.textContent = freshText;
+                const nextText = updateMap.get(key) || (expNode.classList.contains('explanation-pending') ? fallbackMap.get(key) : '');
+                if (nextText) {
+                    expNode.textContent = nextText;
                 }
                 expNode.classList.remove('explanation-pending');
             });
         } catch (err) {
             if (err && err.name === 'AbortError') return;
-            this.resultsContainer.querySelectorAll('.explanation-pending').forEach((node) => {
-                node.classList.remove('explanation-pending');
-            });
+            if (this.lastResult !== data) return;
+            const fallbackMap = new Map();
             resultItems.forEach((item) => {
-                if (item && item.result) item.result.explanation_pending = false;
+                if (!item || !item.result) return;
+                if (item.result.explanation_pending) {
+                    const fallback = this.buildFallbackExplanation(item);
+                    item.result.explanation = fallback;
+                    item.result.explanation_pending = false;
+                    fallbackMap.set(this.normalizeClaimKey(item.claim || ''), fallback);
+                }
             });
-            if (this.lastResult === data) {
-                data.explanations_pending = false;
-            }
+            data.explanations_pending = false;
+            this.resultsContainer.querySelectorAll('.claim-result[data-claim-key]').forEach((card) => {
+                const expNode = card.querySelector('.explanation-text.explanation-pending');
+                if (!expNode) return;
+                const key = card.getAttribute('data-claim-key') || '';
+                const fallback = fallbackMap.get(key);
+                if (fallback) {
+                    expNode.textContent = fallback;
+                }
+                expNode.classList.remove('explanation-pending');
+            });
         }
+    }
+
+    buildFallbackExplanation(item) {
+        const result = item && item.result ? item.result : {};
+        if (result.policy_note) return String(result.policy_note);
+        const evidence = Array.isArray(result.evidence) ? result.evidence : [];
+        const hosts = [...new Set(
+            evidence
+                .map((entry, idx) => (entry && (entry.host || (entry.url ? this.humanizeSource(entry.url, idx + 1) : ''))) || '')
+                .filter(Boolean)
+        )].slice(0, 3);
+        if (hosts.length) {
+            return `Checked ${hosts.join(', ')}. Detailed summary is unavailable right now — review the cited sources below.`;
+        }
+        const verdict = String(result.verdict || '').toUpperCase();
+        if (verdict.includes('INSUFFICIENT') || verdict.includes('UNVERIFIABLE')) {
+            return 'Not enough credible reporting found to verify this claim yet.';
+        }
+        return 'Detailed summary is unavailable right now — review the cited sources below.';
     }
 
     normalizeClaimKey(text) {

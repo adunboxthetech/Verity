@@ -298,7 +298,8 @@ class FactCheckerApp {
     }
 
     async executeFactCheck(text, hasImage) {
-        this.currentAbortController = new AbortController();
+        const controller = new AbortController();
+        this.currentAbortController = controller;
         this.checkCancelled = false;
         this.showLoading();
         try {
@@ -311,15 +312,15 @@ class FactCheckerApp {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload),
-                    signal: this.currentAbortController.signal
+                    signal: controller.signal
                 });
             } else {
-                const payload = this.buildPayload(text);
+                const payload = { ...this.buildPayload(text), fast: true };
                 response = await fetch(`${this.apiUrl}/fact-check`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload),
-                    signal: this.currentAbortController.signal
+                    signal: controller.signal
                 });
             }
 
@@ -331,6 +332,10 @@ class FactCheckerApp {
 
             const data = await response.json();
             this.displayResults(data);
+
+            if (data && data.explanations_pending && !this.checkCancelled) {
+                this.fetchExplanationsProgressive(data, controller.signal);
+            }
         } catch (error) {
             if (error.name === 'AbortError' || this.checkCancelled) {
                 return;
@@ -340,6 +345,79 @@ class FactCheckerApp {
         } finally {
             this.hideLoading(this.checkCancelled);
         }
+    }
+
+    async fetchExplanationsProgressive(data, signal) {
+        const resultItems = Array.isArray(data.fact_check_results) ? data.fact_check_results : [];
+        const pending = resultItems
+            .filter(item => item && item.claim && item.result && item.result.explanation_pending)
+            .map(item => ({
+                claim: item.claim,
+                verdict: item.result.verdict || 'INSUFFICIENT EVIDENCE',
+                sensitivity: item.result.sensitivity || 'medium',
+                is_time_sensitive: Boolean(item.result.is_time_sensitive),
+                is_local: Boolean(item.result.is_local),
+                policy_note: item.result.policy_note || '',
+                evidence: Array.isArray(item.result.evidence) ? item.result.evidence.slice(0, 6) : [],
+            }));
+        if (!pending.length) return;
+
+        try {
+            const resp = await fetch(`${this.apiUrl}/fact-check/explain`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ claims: pending }),
+                signal,
+            });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const payload = await resp.json();
+            if (this.checkCancelled || this.lastResult !== data) return;
+
+            const updates = Array.isArray(payload.explanations) ? payload.explanations : [];
+            const updateMap = new Map(
+                updates
+                    .filter(u => u && u.claim && u.explanation)
+                    .map(u => [this.normalizeClaimKey(u.claim), u.explanation])
+            );
+
+            resultItems.forEach((item) => {
+                if (!item || !item.result) return;
+                const key = this.normalizeClaimKey(item.claim || '');
+                const freshText = updateMap.get(key);
+                if (freshText) {
+                    item.result.explanation = freshText;
+                }
+                item.result.explanation_pending = false;
+            });
+            data.explanations_pending = false;
+
+            const cards = this.resultsContainer.querySelectorAll('.claim-result[data-claim-key]');
+            cards.forEach((card) => {
+                const key = card.getAttribute('data-claim-key') || '';
+                const expNode = card.querySelector('.explanation-text');
+                if (!expNode) return;
+                const freshText = updateMap.get(key);
+                if (freshText) {
+                    expNode.textContent = freshText;
+                }
+                expNode.classList.remove('explanation-pending');
+            });
+        } catch (err) {
+            if (err && err.name === 'AbortError') return;
+            this.resultsContainer.querySelectorAll('.explanation-pending').forEach((node) => {
+                node.classList.remove('explanation-pending');
+            });
+            resultItems.forEach((item) => {
+                if (item && item.result) item.result.explanation_pending = false;
+            });
+            if (this.lastResult === data) {
+                data.explanations_pending = false;
+            }
+        }
+    }
+
+    normalizeClaimKey(text) {
+        return String(text || '').replace(/^\[image\]\s*/i, '').trim().toLowerCase().replace(/\s+/g, ' ');
     }
 
     cancelFactCheck() {
@@ -712,10 +790,24 @@ class FactCheckerApp {
         const statusLabel = result.result.status_label || this.getStatusLabel(result.result.verdict);
 
         div.className = `claim-result ${verdictClass}`;
+        div.setAttribute('data-claim-key', this.normalizeClaimKey(result.claim || ''));
 
         // Format the explanation nicely instead of showing raw JSON
         let explanation = result.result.explanation || 'No explanation provided';
         let extractedSources = result.result.sources || [];
+        const isPendingExplanation = Boolean(result.result.explanation_pending);
+
+        const metaChips = [];
+        if (result.result.sensitivity === 'high') {
+            metaChips.push('<span class="context-chip sensitivity-high"><i class="fas fa-shield-halved"></i> High sensitivity</span>');
+        }
+        if (result.result.is_time_sensitive) {
+            metaChips.push('<span class="context-chip time-sensitive"><i class="fas fa-bolt"></i> Time-sensitive</span>');
+        }
+        if (result.result.is_local) {
+            metaChips.push('<span class="context-chip local-context"><i class="fas fa-location-dot"></i> Local / regional</span>');
+        }
+        const metaChipsHtml = metaChips.length ? `<div class="context-chips">${metaChips.join('')}</div>` : '';
 
         const evidenceProfileHtml = this.renderEvidenceProfile(result.result.evidence_profile);
         const evidenceHtml = this.renderEvidence(result.result.evidence || []);
@@ -794,9 +886,11 @@ class FactCheckerApp {
                 <strong>Confidence:</strong> ${this.escapeHtml(String(result.result.confidence || 'N/A'))}%
             </div>
 
+            ${metaChipsHtml}
+
             <div class="explanation">
                 <i class="fas fa-info-circle"></i>
-                <strong>Analysis:</strong> ${this.escapeHtml(explanation)}
+                <strong>Analysis:</strong> <span class="explanation-text${isPendingExplanation ? ' explanation-pending' : ''}">${this.escapeHtml(explanation)}</span>
             </div>
             ${evidenceProfileHtml}
             ${sourcesHtml}
@@ -1927,8 +2021,8 @@ class MysticalEngine {
             ghost.remove();
         }, 2000 + text.length * 15);
 
-        // Allow API call to proceed
-        if (onComplete) setTimeout(onComplete, 500);
+        // Start API request immediately while shatter animation runs visually.
+        if (onComplete) onComplete();
     }
 
     shatterImage(imageElement, onComplete) {
@@ -1990,7 +2084,8 @@ class MysticalEngine {
             ghost.remove();
         }, 1600);
 
-        if (onComplete) setTimeout(onComplete, 500);
+        // Start API request immediately while image shatter animation runs visually.
+        if (onComplete) onComplete();
     }
 
     animateParticles() {
@@ -2088,12 +2183,10 @@ class MysticalEngine {
             });
         }
 
-        // Return main WebGL cloud to ambient state
+        // Return main WebGL cloud to ambient state without delaying results display.
         this.setLoadingState(0.0);
 
-        setTimeout(() => {
-            if (onComplete) onComplete();
-        }, 800);
+        if (onComplete) onComplete();
     }
 
     triggerReveal() {

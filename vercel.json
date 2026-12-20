@@ -60,6 +60,10 @@
       "dest": "/app.py"
     },
     {
+      "src": "/fact-check/explain",
+      "dest": "/app.py"
+    },
+    {
       "src": "/fact-check-image",
       "dest": "/app.py"
     },

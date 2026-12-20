@@ -13,10 +13,13 @@ except Exception:
     pass
 
 from api.core import (
+    EXA_API_KEY,
     GEMINI_API_KEY,
+    GEMINI_DECISION_MODEL,
     GROQ_API_KEY,
     MAX_TEXT_INPUT_CHARS,
     _get_env_var_insensitive,
+    explain_claims_batch,
     fact_check_extension_post_input,
     fact_check_image_input,
     fact_check_text_input,
@@ -101,12 +104,16 @@ def health_check():
         or GEMINI_API_KEY
         or _get_env_var_insensitive("GOOGLE_API_KEY")
     )
+    exa_set = bool(_get_env_var_insensitive("EXA_API_KEY") or EXA_API_KEY)
     return jsonify(
         {
             "status": "healthy",
             "timestamp": time.time(),
             "groq_api_key_set": groq_set,
             "gemini_api_key_set": gemini_set,
+            "exa_api_key_set": exa_set,
+            "decision_model": GEMINI_DECISION_MODEL if gemini_set else None,
+            "search_provider": "exa_lite+news_rss" if exa_set else "news_rss+bing",
             "primary_provider": "groq"
             if groq_set
             else ("gemini" if gemini_set else "none"),
@@ -120,6 +127,7 @@ def fact_check():
     data = request.get_json(silent=True) or {}
     text = data.get("text", "")
     url = data.get("url", "")
+    fast_mode = bool(data.get("fast", False))
 
     if not text and not url:
         return jsonify({"error": "No text or URL provided"}), 400
@@ -131,10 +139,18 @@ def fact_check():
         ), 400
 
     if url:
-        response_data, status_code = fact_check_url_input(url)
+        response_data, status_code = fact_check_url_input(url, fast_mode=fast_mode)
     else:
-        response_data, status_code = fact_check_text_input(text)
+        response_data, status_code = fact_check_text_input(text, fast_mode=fast_mode)
 
+    return jsonify(response_data), status_code
+
+
+@app.route("/fact-check/explain", methods=["POST"])
+@app.route("/api/fact-check/explain", methods=["POST"])
+def fact_check_explain():
+    data = request.get_json(silent=True) or {}
+    response_data, status_code = explain_claims_batch(data.get("claims"))
     return jsonify(response_data), status_code
 
 

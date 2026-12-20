@@ -1625,6 +1625,55 @@ h5,
     }
 }
 
+/* Progressive explanation reveal & sensitivity/freshness chips */
+.context-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: -4px 0 12px;
+}
+
+.context-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    border: 1px solid var(--glass-border);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--muted, #94a3b8);
+}
+
+.context-chip.sensitivity-high {
+    color: #fbbf24;
+    border-color: rgba(251, 191, 36, 0.35);
+    background: rgba(251, 191, 36, 0.1);
+}
+
+.context-chip.time-sensitive {
+    color: #38bdf8;
+    border-color: rgba(56, 189, 248, 0.35);
+    background: rgba(56, 189, 248, 0.1);
+}
+
+.context-chip.local-context {
+    color: #a78bfa;
+    border-color: rgba(167, 139, 250, 0.35);
+    background: rgba(167, 139, 250, 0.1);
+}
+
+.explanation-text {
+    transition: opacity 0.25s ease;
+}
+
+.explanation-pending {
+    opacity: 0.65;
+    font-style: italic;
+}
+
 /* Force interactive elements to be above everything and clickable */
 button,
 .icon-btn,

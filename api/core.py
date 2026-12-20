@@ -258,6 +258,14 @@ def _should_retry_groq_vision_response(
     )
 
 
+def _is_groq_json_validation_error(response: GeminiResponse) -> bool:
+    """Detect Groq strict JSON-mode validation failures (HTTP 400 json_validate_failed)."""
+    lowered = (response.body or "").lower()
+    return response.status_code == 400 and (
+        "failed to generate json" in lowered or "json_validate_failed" in lowered
+    )
+
+
 def _friendly_upstream_error(message: str) -> str:
     value = _clean_text(message)
     lowered = value.lower()
@@ -2026,12 +2034,17 @@ def _has_claim_signal(text: str) -> bool:
     words = t.split()
     if len(words) < 6:
         return False
+    # Headlines / multi-clause posts (8+ non-URL words) are worth checking even
+    # when they use verbs outside the short list below (e.g. "Takes", "Bypass", ": Report").
+    if len(words) >= 8:
+        return True
     if re.search(
         r"\b(is|are|was|were|has|have|had|will|won|lost|died|born|founded|"
-        r"announced|said|says|claims|reports|files|accused|convicted|acquitted|"
-        r"killed|arrested|sentenced|caused|proved|debunked|manufacture|manufactures|"
-        r"manufactured|build|builds|built|produce|produces|produced|launch|launches|"
-        r"launched|open|opens|opened|invest|invests|invested|export|exports|import|imports)\b",
+        r"announced|said|says|claims|report|reports|reported|files|accused|convicted|acquitted|"
+        r"killed|arrested|sentenced|caused|proved|debunked|take|takes|took|bypass|bypasses|"
+        r"manufacture|manufactures|manufactured|build|builds|built|produce|produces|produced|"
+        r"launch|launches|launched|open|opens|opened|invest|invests|invested|export|exports|import|imports|"
+        r"warn|warns|warned|cut|cuts|raise|raises|drop|drops|ban|bans|banned|confirm|confirms|deny|denies)\b",
         t,
     ):
         return True
@@ -2926,7 +2939,9 @@ class FactChecker:
                 "Authorization": f"Bearer {self.groq_api_key}",
             }
             model_failed = False
-            for attempt in range(retries):
+            retried_without_json_mode = False
+            attempt = 0
+            while attempt < retries:
                 try:
                     req = urllib_request.Request(
                         GROQ_URL_BASE,
@@ -2966,6 +2981,18 @@ class FactChecker:
                         return response
                     if response.status_code not in GEMINI_TRANSIENT_STATUS_CODES:
                         if _should_retry_groq_vision_response(response, model):
+                            attempt += 1
+                            continue
+                        if (
+                            not retried_without_json_mode
+                            and groq_payload.get("response_format")
+                            and _is_groq_json_validation_error(response)
+                        ):
+                            # Retry once without strict JSON mode so _try_parse_json_block
+                            # can handle fenced JSON or empty-claim responses from Qwen.
+                            retried_without_json_mode = True
+                            groq_payload.pop("response_format", None)
+                            encoded = json.dumps(groq_payload).encode("utf-8")
                             continue
                         model_failed = True
                         break
@@ -2981,6 +3008,7 @@ class FactChecker:
                     )
                     delay = min(delay, MAX_GEMINI_RETRY_DELAY_SECONDS)
                     time.sleep(delay)
+                attempt += 1
             if model_failed and model_index < len(models) - 1:
                 time.sleep(0.5)
                 continue
@@ -4449,6 +4477,16 @@ def _call_groq_fast_json(
             headers=headers,
             timeout=timeout,
         )
+        if resp.status_code == 400 and payload.get("response_format"):
+            lowered = (resp.text or "").lower()
+            if "failed to generate json" in lowered or "json_validate_failed" in lowered:
+                fallback_payload = {k: v for k, v in payload.items() if k != "response_format"}
+                resp = _get_http_session().post(
+                    GROQ_URL_BASE,
+                    json=fallback_payload,
+                    headers=headers,
+                    timeout=timeout,
+                )
         if resp.status_code != 200:
             return None
         content = resp.json()["choices"][0]["message"]["content"]

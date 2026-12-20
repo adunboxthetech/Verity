@@ -343,6 +343,66 @@ class FastPipelineTests(unittest.TestCase):
         self.assertEqual(ev[0]["snippet"], "Detailed snippet kept intact.")
         self.assertEqual(ev[0]["published_at"], "2026-12-20T12:00:00+00:00")
 
+    def test_has_claim_signal_accepts_news_headlines_and_skips_short_titles(self):
+        self.assertTrue(
+            core._has_claim_signal(
+                "Google's Sergey Brin Takes AI Control, Employees Bypass Sundar Pichai For Chips: Report https://www.ndtv.com/story"
+            )
+        )
+        self.assertFalse(core._has_claim_signal("The fall of Chegg"))
+
+    def test_post_groq_retries_without_json_mode_on_json_validate_failed(self):
+        import io
+        import json as _json
+        from urllib import error as urllib_error
+
+        checker = core.FactChecker(api_key="", groq_api_key="groq-key")
+        sent_payloads = []
+
+        class _FakeResp:
+            status = 200
+            headers = {}
+
+            def read(self):
+                return _json.dumps(
+                    {"choices": [{"message": {"content": '```json\n{"claims": []}\n```'}}]}
+                ).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=0):
+            body = _json.loads(req.data.decode("utf-8"))
+            sent_payloads.append(body)
+            if len(sent_payloads) == 1:
+                raise urllib_error.HTTPError(
+                    req.full_url,
+                    400,
+                    "Bad Request",
+                    {},
+                    io.BytesIO(
+                        b'{"error":{"message":"Failed to generate JSON. Please adjust your prompt.","code":"json_validate_failed"}}'
+                    ),
+                )
+            return _FakeResp()
+
+        with patch("api.core.urllib_request.urlopen", side_effect=fake_urlopen):
+            resp = checker._post_groq(
+                {
+                    "messages": [{"role": "user", "content": "test"}],
+                    "response_format": {"type": "json_object"},
+                },
+                use_vision=True,
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(sent_payloads), 2)
+        self.assertIn("response_format", sent_payloads[0])
+        self.assertNotIn("response_format", sent_payloads[1])
+
 
 if __name__ == "__main__":
     unittest.main()

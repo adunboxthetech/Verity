@@ -403,6 +403,51 @@ class FastPipelineTests(unittest.TestCase):
         self.assertIn("response_format", sent_payloads[0])
         self.assertNotIn("response_format", sent_payloads[1])
 
+    def test_multilingual_script_detection_and_dual_query_retrieval(self):
+        self.assertTrue(core._has_non_english_script("জলহস্তীর মাংস দিয়ে বনভোজন!"))
+        self.assertFalse(core._has_non_english_script("Five people died in Kenya."))
+
+        seen_queries = []
+
+        def fake_exa(query, **kwargs):
+            seen_queries.append(query)
+            return [
+                {
+                    "url": "https://www.bbc.com/news/world-africa-example",
+                    "title": "Five die in Kenya after eating hippo meat",
+                    "snippet": "Five people died and nearly 200 fell ill in Kenya.",
+                }
+            ]
+
+        with (
+            patch("api.core._resolve_exa_api_key", return_value="exa-key"),
+            patch("api.core._search_exa_sources", side_effect=fake_exa),
+            patch("api.core._search_google_news_rss", return_value=[]),
+            patch("api.core._search_bing_news_rss", return_value=[]),
+        ):
+            items = core._gather_fast_evidence(
+                "জলহস্তীর মাংস দিয়ে বনভোজন! কেনিয়ায় মৃত ৫, অসুস্থ প্রায় ২০০",
+                extra_queries=["Picnic with hippopotamus meat 5 dead nearly 200 sick Kenya"],
+            )
+
+        self.assertEqual(len(items), 1)
+        self.assertIn("জলহস্তীর মাংস দিয়ে বনভোজন! কেনিয়ায় মৃত ৫, অসুস্থ প্রায় ২০০", seen_queries)
+        self.assertIn("Picnic with hippopotamus meat 5 dead nearly 200 sick Kenya", seen_queries)
+
+    def test_gemini_multilingual_image_extraction_skips_groq_on_valid_empty(self):
+        fake_checker = MagicMock(spec=core.FactChecker)
+        fake_checker.last_image_error = ""
+        with (
+            patch("api.core._get_checker", return_value=(fake_checker, None)),
+            patch("api.core._should_use_fast_pipeline", return_value=True),
+            patch("api.core._resolve_gemini_api_key", return_value="gem-key"),
+            patch("api.core._extract_image_claims_multilingual", return_value=([], "")),
+        ):
+            resp, status = core.fact_check_image_input("data:image/png;base64,abc", None)
+        self.assertEqual(status, 200)
+        self.assertEqual(resp["claims_found"], 0)
+        fake_checker.fact_check_image_content.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2334,16 +2334,16 @@ def _extract_twitter(url: str) -> Optional[Dict[str, Any]]:
                 images.append(cleaned)
         images = _dedupe(images)
 
-    try:
-        # Newer syndication endpoint with richer media details
-        result_url = "https://cdn.syndication.twimg.com/tweet-result"
-        resp = requests.get(
-            result_url,
-            params={"id": tweet_id, "lang": "en"},
-            headers=DEFAULT_HEADERS,
-            timeout=10,
-        )
-        if resp.status_code == 200:
+    def _fetch_syndication_result() -> Optional[Tuple[str, str, List[str]]]:
+        try:
+            resp = requests.get(
+                "https://cdn.syndication.twimg.com/tweet-result",
+                params={"id": tweet_id, "lang": "en"},
+                headers=DEFAULT_HEADERS,
+                timeout=5,
+            )
+            if resp.status_code != 200:
+                return None
             data = resp.json()
             text = _pick_text(data)
             screen_name = _pick_screen_name(data)
@@ -2372,19 +2372,20 @@ def _extract_twitter(url: str) -> Optional[Dict[str, Any]]:
                     media_url = media.get("media_url_https") or media.get("media_url")
                     if media_url:
                         candidate_images.append(media_url)
-            _merge_candidate(text, title, candidate_images)
-    except Exception:
-        pass
+            return text, title, candidate_images
+        except Exception:
+            return None
 
-    try:
-        api_url = "https://cdn.syndication.twimg.com/widgets/tweet"
-        resp = requests.get(
-            api_url,
-            params={"id": tweet_id, "lang": "en"},
-            headers=DEFAULT_HEADERS,
-            timeout=10,
-        )
-        if resp.status_code == 200:
+    def _fetch_syndication_widget() -> Optional[Tuple[str, str, List[str]]]:
+        try:
+            resp = requests.get(
+                "https://cdn.syndication.twimg.com/widgets/tweet",
+                params={"id": tweet_id, "lang": "en"},
+                headers=DEFAULT_HEADERS,
+                timeout=5,
+            )
+            if resp.status_code != 200:
+                return None
             data = resp.json()
             text = data.get("text") or data.get("full_text") or ""
             user = data.get("user") or {}
@@ -2399,27 +2400,30 @@ def _extract_twitter(url: str) -> Optional[Dict[str, Any]]:
                     candidate_images.append(photo.get("url"))
             if data.get("video") and data["video"].get("poster"):
                 candidate_images.append(data["video"]["poster"])
-            _merge_candidate(text, title, candidate_images)
-    except Exception:
-        pass
+            return text, title, candidate_images
+        except Exception:
+            return None
 
-    # Critical fallback for X media extraction when syndication lacks images.
-    proxy = _extract_twitter_via_proxy(url)
-    if proxy:
-        _merge_candidate(
+    def _fetch_proxy() -> Optional[Tuple[str, str, List[str]]]:
+        proxy = _extract_twitter_via_proxy(url)
+        if not proxy:
+            return None
+        return (
             proxy.get("text", ""),
             proxy.get("title", "Twitter/X post"),
             proxy.get("images", []),
         )
 
-    try:
-        oembed = requests.get(
-            "https://publish.twitter.com/oembed",
-            params={"url": url},
-            headers=DEFAULT_HEADERS,
-            timeout=10,
-        )
-        if oembed.status_code == 200:
+    def _fetch_oembed() -> Optional[Tuple[str, str, List[str]]]:
+        try:
+            oembed = requests.get(
+                "https://publish.twitter.com/oembed",
+                params={"url": url},
+                headers=DEFAULT_HEADERS,
+                timeout=5,
+            )
+            if oembed.status_code != 200:
+                return None
             data = oembed.json()
             html = data.get("html", "")
             text = (
@@ -2427,9 +2431,55 @@ def _extract_twitter(url: str) -> Optional[Dict[str, Any]]:
                 if html
                 else data.get("title", "")
             )
-            _merge_candidate(text, data.get("author_name") or "Twitter/X post", [])
-    except Exception:
-        pass
+            return text, data.get("author_name") or "Twitter/X post", []
+        except Exception:
+            return None
+
+    # Fetch all X extraction endpoints in parallel and return early once both
+    # text and image URLs are available (fxtwitter typically wins in ~300ms).
+    executor = ThreadPoolExecutor(max_workers=4)
+    try:
+        future_order = [
+            executor.submit(_fetch_syndication_result),
+            executor.submit(_fetch_syndication_widget),
+            executor.submit(_fetch_proxy),
+            executor.submit(_fetch_oembed),
+        ]
+        results_by_future: Dict[Any, Optional[Tuple[str, str, List[str]]]] = {}
+        for future in as_completed(future_order):
+            try:
+                candidate = future.result()
+            except Exception:
+                candidate = None
+            results_by_future[future] = candidate
+            if candidate:
+                _merge_candidate(*candidate)
+                if best_text and images:
+                    break
+        # Apply preferred merge ordering when multiple endpoints finished.
+        if best_text or images:
+            ordered_text = ""
+            ordered_title = "Twitter/X post"
+            ordered_images: List[str] = []
+            for future in future_order:
+                cand = results_by_future.get(future)
+                if not cand:
+                    continue
+                c_text, c_title, c_images = cand
+                c_text = _sanitize_twitter_text(c_text)
+                if c_text and not ordered_text:
+                    ordered_text = c_text
+                if c_title and ordered_title == "Twitter/X post":
+                    ordered_title = c_title
+                for media_url in c_images:
+                    cleaned = _clean_media_url(media_url)
+                    if cleaned:
+                        ordered_images.append(cleaned)
+            best_text = ordered_text or best_text
+            best_title = ordered_title if ordered_title != "Twitter/X post" else best_title
+            images = _dedupe(ordered_images or images)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
     if best_text or images:
         return {"text": best_text, "title": best_title, "images": images}
@@ -2462,7 +2512,7 @@ def _extract_twitter_via_proxy(url: str) -> Optional[Dict[str, Any]]:
     tweet_id = match.group(1)
     try:
         proxy_url = f"https://api.fxtwitter.com/i/status/{tweet_id}"
-        resp = requests.get(proxy_url, headers=DEFAULT_HEADERS, timeout=10)
+        resp = requests.get(proxy_url, headers=DEFAULT_HEADERS, timeout=5)
         if resp.status_code != 200:
             return None
         data = resp.json()
@@ -4607,6 +4657,8 @@ def _evaluate_claim_with_decision2(
                 "Mark FALSE only when credible evidence directly contradicts the claim. "
                 "For local or regional news, established regional newspapers, wire services, "
                 "and official municipal/state/weather/police sources count as credible evidence. "
+                "For low/medium-sensitivity company, tech, or job-listing quotes, multiple independent "
+                "specialist outlets or indexed copies of the same primary posting also count as credible corroboration. "
                 "If coverage is missing, stale, too early, or only uncorroborated social/blog noise, "
                 "choose INSUFFICIENT_EVIDENCE."
             ),
@@ -5322,29 +5374,52 @@ def fact_check_url_input(
     should_analyze_text = bool(text) and (
         not image_urls or _has_substantial_article_text(text) or _has_claim_signal(text)
     )
-    if should_analyze_text:
-        if use_fast:
-            pipeline = _run_fast_text_pipeline(
-                text,
-                input_type="url",
-                fast_mode=fast_mode,
-                seed_evidence=seed_evidence,
-            )
-            results.extend(pipeline["results"])
-            timings_ms = {"extract_ms": extract_ms, **pipeline["timings_ms"]}
-        else:
-            results.extend(checker.fact_check_text_claims(text))
-            text_analysis_error = checker.last_text_error
-            if results and image_urls and hasattr(checker, "_rate_limit_pause"):
-                checker._rate_limit_pause()
-
     image_analysis_results: List[Dict[str, Any]] = []
     image_analysis_skipped_reason = ""
     should_analyze_images = bool(image_urls) and not _has_substantial_article_text(text)
     if image_urls and not should_analyze_images:
         image_analysis_skipped_reason = "Visual analysis skipped because article text was available; image analysis is reserved for image-first posts."
+
+    if use_fast and should_analyze_text and should_analyze_images:
+        # Run fast text verification and image claim extraction concurrently to stay well under serverless timeouts.
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            text_future = executor.submit(
+                _run_fast_text_pipeline,
+                text,
+                "url",
+                fast_mode,
+                seed_evidence,
+            )
+            image_future = executor.submit(
+                _analyze_image_urls_with_queue,
+                checker,
+                image_urls,
+            )
+            pipeline = text_future.result()
+            image_analysis_results = image_future.result()
+        results.extend(pipeline["results"])
+        timings_ms = {"extract_ms": extract_ms, **pipeline["timings_ms"]}
+    else:
+        if should_analyze_text:
+            if use_fast:
+                pipeline = _run_fast_text_pipeline(
+                    text,
+                    input_type="url",
+                    fast_mode=fast_mode,
+                    seed_evidence=seed_evidence,
+                )
+                results.extend(pipeline["results"])
+                timings_ms = {"extract_ms": extract_ms, **pipeline["timings_ms"]}
+            else:
+                results.extend(checker.fact_check_text_claims(text))
+                text_analysis_error = checker.last_text_error
+                if results and image_urls and hasattr(checker, "_rate_limit_pause"):
+                    checker._rate_limit_pause()
+
+        if should_analyze_images:
+            image_analysis_results = _analyze_image_urls_with_queue(checker, image_urls)
+
     if should_analyze_images:
-        image_analysis_results = _analyze_image_urls_with_queue(checker, image_urls)
         for image_result in image_analysis_results:
             checks = image_result.get("checks", [])
             if isinstance(checks, list):

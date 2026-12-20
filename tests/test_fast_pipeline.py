@@ -448,6 +448,22 @@ class FastPipelineTests(unittest.TestCase):
         self.assertEqual(resp["claims_found"], 0)
         fake_checker.fact_check_image_content.assert_not_called()
 
+    def test_partially_true_explanation_prompt_requires_calling_out_mismatch(self):
+        captured = {}
+
+        def fake_groq(prompt, **kwargs):
+            captured["prompt"] = prompt
+            return {"explanation": "Deaths are confirmed, but sources do not describe a picnic."}
+
+        with patch("api.core._call_groq_fast_json", side_effect=fake_groq):
+            out = core.explain_single_claim_fast(
+                claim="Picnic with hippo meat killed 5 in Kenya.",
+                verdict="PARTIALLY TRUE",
+                evidence_items=[{"url": "https://www.bbc.com/story", "host": "bbc.com", "title": "Five die"}],
+            )
+        self.assertIn("BOTH what the evidence confirms AND the exact detail", captured["prompt"])
+        self.assertIn("picnic", out)
+
 
 if __name__ == "__main__":
     unittest.main()

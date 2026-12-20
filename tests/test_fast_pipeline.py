@@ -8,6 +8,7 @@ from app import app
 class FastPipelineTests(unittest.TestCase):
     def setUp(self):
         core._SEARCH_CACHE.clear()
+        core._RESULT_CACHE.clear()
         core._EXA_EXHAUSTED_UNTIL = 0.0
 
     def test_simple_claim_skips_split_while_nuanced_does_not(self):
@@ -463,6 +464,96 @@ class FastPipelineTests(unittest.TestCase):
             )
         self.assertIn("BOTH what the evidence confirms AND the exact detail", captured["prompt"])
         self.assertIn("picnic", out)
+
+    def test_score_and_tag_evidence_breaks_ties_deterministically(self):
+        items = [
+            {"url": "https://www.reuters.com/story-b", "title": "Story B", "snippet": "Text"},
+            {"url": "https://www.apnews.com/story-a", "title": "Story A", "snippet": "Text"},
+        ]
+        order_1 = [i["url"] for i in core._score_and_tag_evidence(items, "generic query")]
+        order_2 = [i["url"] for i in core._score_and_tag_evidence(list(reversed(items)), "generic query")]
+        self.assertEqual(order_1, order_2)
+        self.assertEqual(order_1[0], "https://www.apnews.com/story-a")
+
+    def test_text_result_cache_returns_copy_and_skips_errors(self):
+        fake_pipeline = {
+            "results": [
+                {
+                    "claim": "Paris is in France.",
+                    "result": {
+                        "verdict": "TRUE",
+                        "confidence": 99,
+                        "explanation": "Confirmed.",
+                        "sources": ["https://www.britannica.com/place/Paris"],
+                        "is_time_sensitive": False,
+                    },
+                }
+            ],
+            "timings_ms": {"total_ms": 100},
+        }
+        with (
+            patch("api.core._should_use_fast_pipeline", return_value=True),
+            patch("api.core._run_fast_text_pipeline", return_value=fake_pipeline) as mock_run,
+            patch("api.core._get_checker", return_value=(core.FactChecker(api_key="g", groq_api_key="q"), None)),
+        ):
+            r1, s1 = core.fact_check_text_input("Paris is in France.", fast_mode=True)
+            r1["fact_check_results"][0]["result"]["verdict"] = "MUTATED"
+            r2, s2 = core.fact_check_text_input("paris   is in france.", fast_mode=True)
+
+        self.assertEqual((s1, s2), (200, 200))
+        self.assertEqual(mock_run.call_count, 1)
+        self.assertTrue(r2.get("cache_hit"))
+        self.assertEqual(r2["fact_check_results"][0]["result"]["verdict"], "TRUE")
+
+        # Empty/error results must not be cached.
+        core._RESULT_CACHE.clear()
+        with (
+            patch("api.core._should_use_fast_pipeline", return_value=True),
+            patch("api.core._run_fast_text_pipeline", return_value={"results": [], "timings_ms": {}}) as mock_empty,
+            patch("api.core._get_checker", return_value=(core.FactChecker(api_key="g", groq_api_key="q"), None)),
+        ):
+            core.fact_check_text_input("Empty claim", fast_mode=True)
+            core.fact_check_text_input("Empty claim", fast_mode=True)
+        self.assertEqual(mock_empty.call_count, 2)
+
+    def test_image_result_cache_uses_content_hash(self):
+        extracted = [
+            {
+                "claim": "[Image] Test fact",
+                "result": {"verdict": "TRUE", "confidence": 90, "explanation": "ok", "sources": []},
+            }
+        ]
+        verified = (
+            {
+                "claim": "Test fact",
+                "result": {
+                    "verdict": "TRUE",
+                    "confidence": 90,
+                    "explanation": "Verified.",
+                    "sources": ["https://www.bbc.com/news"],
+                    "is_time_sensitive": True,
+                },
+            },
+            [{"url": "https://www.bbc.com/news", "title": "BBC", "snippet": "Text"}],
+            {"total_ms": 50},
+        )
+        with (
+            patch("api.core._should_use_fast_pipeline", return_value=True),
+            patch("api.core._resolve_gemini_api_key", return_value="gem-key"),
+            patch("api.core._get_checker", return_value=(core.FactChecker(api_key="g", groq_api_key="q"), None)),
+            patch("api.core._extract_image_claims_multilingual", return_value=(extracted, "")) as mock_ocr,
+            patch("api.core._verify_single_claim_fast", return_value=verified) as mock_verify,
+        ):
+            r1, s1 = core.fact_check_image_input("data:image/png;base64,samebytes", None)
+            r2, s2 = core.fact_check_image_input("data:image/png;base64,samebytes", None)
+
+        self.assertEqual((s1, s2), (200, 200))
+        self.assertEqual(mock_ocr.call_count, 1)
+        self.assertEqual(mock_verify.call_count, 1)
+        self.assertFalse(r1.get("cache_hit", False))
+        self.assertTrue(r2.get("cache_hit"))
+        # Time-sensitive results use the shorter TTL.
+        self.assertEqual(core._result_cache_ttl(r1["fact_check_results"]), core.FAST_NEWS_CACHE_TTL_SECONDS)
 
 
 if __name__ == "__main__":

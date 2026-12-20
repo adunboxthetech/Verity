@@ -1,6 +1,8 @@
 import base64
+import copy
 import datetime
 import email.utils
+import hashlib
 import html as htmllib
 import ipaddress
 import json
@@ -126,8 +128,10 @@ GROQ_MAX_IMAGE_SIZE_BYTES = 4 * 1024 * 1024  # Groq limits base64 images to 4MB
 UPSTREAM_TIMEOUT_SECONDS = 25
 SEARCH_CACHE_TTL_SECONDS = 10 * 60
 FAST_NEWS_CACHE_TTL_SECONDS = 2 * 60
+RESULT_CACHE_TTL_SECONDS = 10 * 60
 EVIDENCE_PAGE_CACHE_TTL_SECONDS = 30 * 60
 SEARCH_CACHE_MAX_ITEMS = 256
+RESULT_CACHE_MAX_ITEMS = 128
 EVIDENCE_PAGE_CACHE_MAX_ITEMS = 256
 EXA_TIMEOUT_SECONDS = 4.0
 EXA_NEWS_UPGRADE_TIMEOUT_SECONDS = 4.5
@@ -140,6 +144,7 @@ EXA_EXHAUSTED_COOLDOWN_SECONDS = 10 * 60
 _CACHE_LOCK = threading.RLock()
 _SEARCH_CACHE: Dict[Tuple[str, int], Tuple[float, List[Dict[str, str]]]] = {}
 _EVIDENCE_PAGE_CACHE: Dict[str, Tuple[float, Dict[str, str]]] = {}
+_RESULT_CACHE: Dict[Tuple[Any, ...], Tuple[float, int, Dict[str, Any]]] = {}
 _THREAD_LOCAL = threading.local()
 _EXA_EXHAUSTED_UNTIL = 0.0
 
@@ -196,6 +201,50 @@ def _prune_caches(now: Optional[float] = None) -> None:
         EVIDENCE_PAGE_CACHE_MAX_ITEMS,
         now,
     )
+    expired_results = [
+        key
+        for key, (timestamp, ttl, _) in _RESULT_CACHE.items()
+        if now - timestamp > ttl
+    ]
+    for key in expired_results:
+        _RESULT_CACHE.pop(key, None)
+    overflow = len(_RESULT_CACHE) - RESULT_CACHE_MAX_ITEMS
+    if overflow > 0:
+        oldest_results = sorted(_RESULT_CACHE, key=lambda key: _RESULT_CACHE[key][0])[:overflow]
+        for key in oldest_results:
+            _RESULT_CACHE.pop(key, None)
+
+
+def _get_cached_result(cache_key: Tuple[Any, ...]) -> Optional[Dict[str, Any]]:
+    now = time.time()
+    with _CACHE_LOCK:
+        entry = _RESULT_CACHE.get(cache_key)
+        if not entry:
+            return None
+        timestamp, ttl, payload = entry
+        if now - timestamp > ttl:
+            _RESULT_CACHE.pop(cache_key, None)
+            return None
+        copied = copy.deepcopy(payload)
+        copied["cache_hit"] = True
+        return copied
+
+
+def _store_cached_result(
+    cache_key: Tuple[Any, ...], payload: Dict[str, Any], ttl_seconds: int
+) -> None:
+    now = time.time()
+    with _CACHE_LOCK:
+        _RESULT_CACHE[cache_key] = (now, ttl_seconds, copy.deepcopy(payload))
+        _prune_caches(now)
+
+
+def _result_cache_ttl(results: List[Dict[str, Any]]) -> int:
+    is_time_sensitive = any(
+        isinstance(item, dict) and bool((item.get("result") or {}).get("is_time_sensitive"))
+        for item in results
+    )
+    return FAST_NEWS_CACHE_TTL_SECONDS if is_time_sensitive else RESULT_CACHE_TTL_SECONDS
 
 
 def _try_parse_json_block(s: Optional[str]) -> Optional[Any]:
@@ -4192,29 +4241,29 @@ def _score_and_tag_evidence(
         normalized["source_notes"] = notes
         deduped.append(normalized)
 
-    indexed = list(enumerate(deduped))
-    indexed.sort(
-        key=lambda pair: (
-            int(pair[1].get("source_authority_score") or 0)
-            + (18 if pair[1].get("published_at") else 0)
-            + (10 if pair[1].get("snippet") else 0)
-            + (
-                sum(
-                    5
-                    for term in _extract_claim_terms(query)[:8]
-                    if term
-                    in (
-                        f"{pair[1].get('publisher_host', '')} "
-                        f"{pair[1].get('title', '')} "
-                        f"{pair[1].get('snippet', '')}"
-                    ).lower()
-                )
-            ),
-            -pair[0],
-        ),
-        reverse=True,
-    )
-    return [item for _, item in indexed]
+    # Tie-break deterministically by host and URL instead of network arrival order
+    # so identical evidence sets always enter Decision 2 in the exact same sequence.
+    def _rank_key(item: Dict[str, str]) -> Tuple[int, str, str]:
+        score = (
+            int(item.get("source_authority_score") or 0)
+            + (18 if item.get("published_at") else 0)
+            + (10 if item.get("snippet") else 0)
+            + sum(
+                5
+                for term in _extract_claim_terms(query)[:8]
+                if term
+                in (
+                    f"{item.get('publisher_host', '')} "
+                    f"{item.get('title', '')} "
+                    f"{item.get('snippet', '')}"
+                ).lower()
+            )
+        )
+        host = (item.get("publisher_host") or _source_host(item.get("url", ""))).lower()
+        return (-score, host, item.get("url", ""))
+
+    deduped.sort(key=_rank_key)
+    return deduped
 
 
 def _search_exa_sources(
@@ -5386,7 +5435,13 @@ def fact_check_text_input(
         }, 500
 
     timings_ms: Optional[Dict[str, Any]] = None
-    if isinstance(checker, FactChecker) and _should_use_fast_pipeline():
+    use_fast_text = isinstance(checker, FactChecker) and _should_use_fast_pipeline()
+    cache_key: Optional[Tuple[Any, ...]] = None
+    if use_fast_text:
+        cache_key = ("text", bool(fast_mode), text.lower())
+        cached = _get_cached_result(cache_key)
+        if cached is not None:
+            return cached, 200
         pipeline = _run_fast_text_pipeline(
             structured_text, input_type="text", fast_mode=fast_mode
         )
@@ -5421,6 +5476,8 @@ def fact_check_text_input(
         response["timings_ms"] = timings_ms
     if checker.last_text_error and not results:
         response["analysis_error"] = checker.last_text_error
+    elif use_fast_text and cache_key is not None and results:
+        _store_cached_result(cache_key, response, _result_cache_ttl(results))
     return response, 200
 
 
@@ -5436,10 +5493,19 @@ def fact_check_image_input(
         return {"error": checker_error or "No AI provider API key configured"}, 500
 
     original_image = image_url or ("data_url" if image_data_url else None)
+    use_fast_image = isinstance(checker, FactChecker) and _should_use_fast_pipeline()
+    cache_key: Optional[Tuple[Any, ...]] = None
+    if use_fast_image:
+        digest_source = image_data_url or image_url or ""
+        img_hash = hashlib.sha256(digest_source.encode("utf-8", errors="ignore")).hexdigest()
+        cache_key = ("image", img_hash)
+        cached = _get_cached_result(cache_key)
+        if cached is not None:
+            return cached, 200
+
     if not image_data_url and image_url:
         image_data_url = _download_image_as_data_url(image_url)
 
-    use_fast_image = isinstance(checker, FactChecker) and _should_use_fast_pipeline()
     results: List[Dict[str, Any]] = []
     gem_err = ""
     if use_fast_image and _resolve_gemini_api_key():
@@ -5511,6 +5577,8 @@ def fact_check_image_input(
     }
     if image_analysis_error and not results:
         response["image_analysis_error"] = image_analysis_error
+    elif use_fast_image and cache_key is not None and results:
+        _store_cached_result(cache_key, response, _result_cache_ttl(results))
     return response, 200
 
 

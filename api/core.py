@@ -2684,6 +2684,8 @@ def extract_content_from_url(url: str) -> Dict[str, Any]:
 
 
 class FactChecker:
+    _is_real_fact_checker = True
+
     def __init__(
         self, api_key: Optional[str] = None, groq_api_key: Optional[str] = None
     ):
@@ -3932,6 +3934,145 @@ def _has_non_latin_indic_script(text: str) -> bool:
     return bool(re.search(r"[\u0900-\u0D7F]", text or ""))
 
 
+def _has_non_english_script(text: str) -> bool:
+    """Detect scripts where adding an English search query improves global coverage."""
+    return bool(
+        re.search(
+            r"[\u0400-\u04FF\u0590-\u06FF\u0900-\u0DFF\u0E00-\u0E7F"
+            r"\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]",
+            text or "",
+        )
+    )
+
+
+def _translate_claim_for_search(claim: str) -> str:
+    """Translate a non-English claim into a concise English search query."""
+    clean = _clean_text(claim)
+    if not clean or not _has_non_english_script(clean):
+        return ""
+    prompt = (
+        "Translate this factual claim into a concise, accurate English search query "
+        "preserving all names, places, animals/objects, numbers, and counts. "
+        'Return ONLY JSON: {"english_query":"..."}.\n\n'
+        f"Claim: {_truncate(clean, 500)}"
+    )
+    parsed: Optional[Dict[str, Any]] = None
+    # Prefer Gemini Flash-Lite for non-English translation accuracy (Indic, Arabic, CJK, etc.).
+    if _resolve_gemini_api_key():
+        parsed = _call_gemini_fast_json(prompt, timeout=8.0)
+    if not (isinstance(parsed, dict) and parsed.get("english_query")) and _resolve_groq_api_key():
+        parsed = _call_groq_fast_json(
+            prompt,
+            reasoning_effort=None,
+            timeout=6.0,
+            model=GROQ_VISION_MODEL,
+            reasoning_format="hidden",
+        )
+    if isinstance(parsed, dict):
+        translated = _clean_search_query(str(parsed.get("english_query") or ""), max_chars=200)
+        if translated and translated.lower() != clean.lower():
+            return translated
+    return ""
+
+
+def _extract_image_claims_multilingual(
+    image_url: Optional[str],
+    image_data_url: Optional[str],
+    max_claims: int = MAX_IMAGE_CLAIMS,
+    timeout: float = 12.0,
+) -> Tuple[List[Dict[str, Any]], str]:
+    """Use Gemini 3.5 Flash-Lite (non-grounded, $0 free tier) for accurate multilingual OCR + claim extraction."""
+    gemini_key = _resolve_gemini_api_key()
+    if not gemini_key:
+        return [], "missing_gemini_key"
+
+    resolved_data_url = image_data_url
+    if not resolved_data_url and image_url:
+        resolved_data_url = _download_image_as_data_url(image_url)
+
+    image_part: Optional[Dict[str, Any]] = None
+    if resolved_data_url:
+        match = re.match(r"data:([^;]+);base64,(.+)", resolved_data_url, re.DOTALL)
+        if match:
+            image_part = {
+                "inline_data": {
+                    "mime_type": match.group(1),
+                    "data": match.group(2),
+                }
+            }
+    elif image_url:
+        mime_type = "image/jpeg"
+        lower = image_url.lower()
+        if ".png" in lower:
+            mime_type = "image/png"
+        elif ".webp" in lower:
+            mime_type = "image/webp"
+        elif ".gif" in lower:
+            mime_type = "image/gif"
+        image_part = {"file_data": {"mime_type": mime_type, "file_uri": image_url}}
+
+    if image_part is None:
+        return [], "unreadable_image"
+
+    current_date = datetime.date.today().isoformat()
+    prompt = (
+        f"Today's date is {current_date}. Analyze this image (it may be a news graphic, screenshot, meme, chart, headline, or social post in ANY language — Bengali, Hindi, Tamil, Telugu, Arabic, Spanish, Chinese, English, etc.). "
+        "Focus ONLY on substantive text, headlines, numbers, quotes, charts, and statistics visible inside the image. "
+        "Ignore UI chrome, buttons, timestamps, usernames, profile pictures, channel watermarks, and engagement counts. "
+        "Step 1: Transcribe the exact visible text in its ORIGINAL language into raw_text. "
+        "Step 2: Set language to the ISO code (e.g. 'bn', 'hi', 'en'). "
+        f"Step 3: Extract up to {max_claims} concrete, verifiable factual claims written accurately in English into claims, preserving EXACT names, places, entities, numbers, and counts. "
+        "Never guess or invent unreadable text. Do not describe background objects unless stated in the text. "
+        'Return ONLY JSON: {"raw_text":"...","language":"...","claims":["..."]}. '
+        'If the image has no factual claims or readable news text, return {"raw_text":"","language":"","claims":[]}.'
+    )
+    model = GEMINI_FALLBACK_MODELS[0] if GEMINI_FALLBACK_MODELS else GEMINI_PRIMARY_MODEL
+    url = f"{GEMINI_URL_BASE}/{model}:generateContent"
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}, image_part]}],
+        "generationConfig": {"response_mime_type": "application/json"},
+    }
+    headers = {
+        "x-goog-api-key": gemini_key,
+        "Content-Type": "application/json",
+    }
+    try:
+        resp = _get_http_session().post(url, json=payload, headers=headers, timeout=timeout)
+        if resp.status_code != 200:
+            return [], f"gemini_status_{resp.status_code}"
+        candidates = resp.json().get("candidates", [])
+        if not candidates or not isinstance(candidates[0], dict):
+            return [], "gemini_empty_candidates"
+        parts = candidates[0].get("content", {}).get("parts", [])
+        text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+        parsed = _try_parse_json_block(text)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("claims"), list):
+            return [], "gemini_invalid_json"
+        raw_text = _clean_text(str(parsed.get("raw_text") or ""))
+        language = _clean_text(str(parsed.get("language") or "")).lower()
+        results: List[Dict[str, Any]] = []
+        for entry in parsed["claims"][:max_claims]:
+            claim_text = _clean_text(str(entry or ""))
+            if not claim_text:
+                continue
+            item: Dict[str, Any] = {
+                "claim": f"[Image] {claim_text}",
+                "result": {
+                    "verdict": "INSUFFICIENT EVIDENCE",
+                    "confidence": 0,
+                    "explanation": "Checking extracted image claim…",
+                    "sources": [],
+                },
+            }
+            if raw_text and language and language != "en":
+                item["original_text"] = raw_text
+                item["language"] = language
+            results.append(item)
+        return results, ""
+    except Exception as exc:
+        return [], f"{type(exc).__name__}: {exc}"
+
+
 def _is_time_sensitive_claim(text: str) -> bool:
     value = _clean_text(text).lower()
     if not value:
@@ -4328,40 +4469,49 @@ def _gather_fast_evidence(
     max_results: int = 6,
     is_time_sensitive: Optional[bool] = None,
     is_local: Optional[bool] = None,
+    extra_queries: Optional[List[str]] = None,
 ) -> List[Dict[str, str]]:
     """Fast, strictly-$0 evidence retrieval: Exa lite + breaking/local RSS in parallel."""
     clean_claim = _clean_search_query(claim, max_chars=240)
     if not clean_claim:
         return []
+    alt_queries = [
+        q
+        for q in _dedupe([_clean_search_query(eq, max_chars=240) for eq in (extra_queries or [])])
+        if q and q.lower() != clean_claim.lower()
+    ][:2]
+    all_queries = [clean_claim] + alt_queries
+
     if is_time_sensitive is None:
-        is_time_sensitive = _is_time_sensitive_claim(clean_claim)
+        is_time_sensitive = any(_is_time_sensitive_claim(q) for q in all_queries)
     if is_local is None:
-        is_local = _is_local_or_regional_claim(clean_claim)
+        is_local = any(_is_local_or_regional_claim(q) for q in all_queries)
 
     exa_available = bool(_resolve_exa_api_key()) and time.time() >= _EXA_EXHAUSTED_UNTIL
-    use_rss = is_time_sensitive or is_local or not exa_available
+    use_rss = is_time_sensitive or is_local or not exa_available or bool(alt_queries)
     exa_ttl = FAST_NEWS_CACHE_TTL_SECONDS if is_time_sensitive else SEARCH_CACHE_TTL_SECONDS
 
     tasks: List[Tuple[str, Any]] = []
-    if exa_available:
-        tasks.append(
-            (
-                "exa",
-                lambda: _search_exa_sources(
-                    clean_claim,
-                    max_results=5,
-                    search_type="lite",
-                    cache_ttl=exa_ttl,
-                ),
+    for query in all_queries:
+        if exa_available:
+            tasks.append(
+                (
+                    "exa",
+                    lambda q=query: _search_exa_sources(
+                        q,
+                        max_results=5,
+                        search_type="lite",
+                        cache_ttl=exa_ttl,
+                    ),
+                )
             )
-        )
-    if use_rss:
-        tasks.append(("gn", lambda: _search_google_news_rss(clean_claim, max_results=4)))
-        tasks.append(("bn", lambda: _search_bing_news_rss(clean_claim, max_results=4)))
+        if use_rss:
+            tasks.append(("gn", lambda q=query: _search_google_news_rss(q, max_results=4)))
+            tasks.append(("bn", lambda q=query: _search_bing_news_rss(q, max_results=4)))
 
     combined: List[Dict[str, str]] = []
     if tasks:
-        with ThreadPoolExecutor(max_workers=len(tasks)) as executor:
+        with ThreadPoolExecutor(max_workers=min(6, len(tasks))) as executor:
             futures = [executor.submit(fn) for _, fn in tasks]
             for future in as_completed(futures):
                 try:
@@ -4387,7 +4537,8 @@ def _gather_fast_evidence(
         except Exception:
             pass
 
-    return _score_and_tag_evidence(combined, clean_claim)[:max_results]
+    rank_query = alt_queries[0] if (alt_queries and _has_non_english_script(clean_claim)) else clean_claim
+    return _score_and_tag_evidence(combined, rank_query)[:max_results]
 
 
 def _call_gemini_decisions(
@@ -4542,6 +4693,7 @@ def _split_claims_fast(text: str, max_claims: int = MAX_CLAIMS) -> List[str]:
     prompt = (
         f"Split the text into up to {max_claims} distinct, atomic factual claims (one simple verifiable fact per string). "
         "Preserve EXACT names, numbers, dates, locations, currencies, and original language. "
+        "Keep shared subject/location context (country, event, person) inside each split claim so no claim stands without context. "
         "Do not split trivial geographic facts like 'X is in Y' or standalone date fragments into separate claims. "
         "Do not invent claims. "
         'Return ONLY JSON: {"claims": ["..."]}. If there are no verifiable claims, return {"claims": []}.\n\n'
@@ -4691,6 +4843,8 @@ def _evaluate_claim_with_decision2(
             "type": "choice",
             "instructions": (
                 "Based ONLY on the retrieved evidence, determine the verdict. "
+                "Evidence may be in English or another language (e.g. Bengali, Hindi, Arabic, etc.) — "
+                "compare meaning faithfully across languages, and never treat a language mismatch alone as insufficient evidence. "
                 "CRITICAL: Absence of global or major-media coverage is NEVER FALSE. "
                 "Mark FALSE only when credible evidence directly contradicts the claim. "
                 "For local or regional news, established regional newspapers, wire services, "
@@ -4998,10 +5152,20 @@ def _verify_single_claim_fast(
     claim: str,
     seed_evidence: Optional[List[Dict[str, str]]] = None,
     include_explanation: bool = True,
+    extra_queries: Optional[List[str]] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, str]], Dict[str, Any]]:
     t_claim = time.perf_counter()
-    is_time_sensitive = _is_time_sensitive_claim(claim)
-    is_local = _is_local_or_regional_claim(claim)
+    query_extras = list(extra_queries or [])
+    if _has_non_english_script(claim):
+        translated_query = _translate_claim_for_search(claim)
+        if translated_query:
+            query_extras.insert(0, translated_query)
+    is_time_sensitive = _is_time_sensitive_claim(claim) or any(
+        _is_time_sensitive_claim(q) for q in query_extras
+    )
+    is_local = _is_local_or_regional_claim(claim) or any(
+        _is_local_or_regional_claim(q) for q in query_extras
+    )
 
     t_search = time.perf_counter()
     raw_evidence = _gather_fast_evidence(
@@ -5009,6 +5173,7 @@ def _verify_single_claim_fast(
         max_results=6,
         is_time_sensitive=is_time_sensitive,
         is_local=is_local,
+        extra_queries=query_extras,
     )
     if seed_evidence:
         raw_evidence = _score_and_tag_evidence(
@@ -5250,10 +5415,18 @@ def fact_check_image_input(
     if not image_data_url and image_url:
         image_data_url = _download_image_as_data_url(image_url)
 
-    results = checker.fact_check_image_content(
-        image_url=image_url, image_data_url=image_data_url
-    )
-    if results and isinstance(checker, FactChecker) and _should_use_fast_pipeline():
+    use_fast_image = isinstance(checker, FactChecker) and _should_use_fast_pipeline()
+    results: List[Dict[str, Any]] = []
+    gem_err = ""
+    if use_fast_image and _resolve_gemini_api_key():
+        results, gem_err = _extract_image_claims_multilingual(
+            image_url=image_url, image_data_url=image_data_url
+        )
+    if not results and (not use_fast_image or not _resolve_gemini_api_key() or gem_err):
+        results = checker.fact_check_image_content(
+            image_url=image_url, image_data_url=image_data_url
+        )
+    if results and use_fast_image:
         seed = (
             [
                 {
@@ -5271,20 +5444,24 @@ def fact_check_image_input(
             futs = [
                 (
                     str(item.get("claim") or ""),
+                    str(item.get("original_text") or ""),
                     ex.submit(
                         _verify_single_claim_fast,
                         re.sub(r"^\[Image\]\s*", "", str(item.get("claim") or ""), flags=re.I),
                         seed,
                         True,
+                        [str(item.get("original_text") or "")] if item.get("original_text") else None,
                     ),
                 )
                 for item in results
                 if isinstance(item, dict) and item.get("claim")
             ]
-            for orig_claim, fut in futs:
+            for orig_claim, raw_orig_text, fut in futs:
                 new_item, raw_ev, _ = fut.result()
                 if orig_claim.startswith("[Image]") and not str(new_item["claim"]).startswith("[Image]"):
                     new_item["claim"] = f"[Image] {new_item['claim']}"
+                if raw_orig_text:
+                    new_item["result"]["original_text"] = raw_orig_text
                 new_results.append(new_item)
                 evidence_by_claim[_clean_search_query(new_item["claim"])] = raw_ev
         results = _enrich_fact_check_results(new_results, evidence_by_claim)
@@ -5317,10 +5494,23 @@ def _analyze_single_image_url(api_key: str, image_url: str) -> Dict[str, Any]:
     try:
         checker = FactChecker(api_key=api_key)
         image_data_url = _download_image_as_data_url(image_url)
-        checks = checker.fact_check_image_content(
-            image_url=None if image_data_url else image_url,
-            image_data_url=image_data_url,
+        checks: List[Dict[str, Any]] = []
+        gem_err = ""
+        use_gemini_img = (
+            bool(getattr(checker, "_is_real_fact_checker", False))
+            and _should_use_fast_pipeline()
+            and bool(_resolve_gemini_api_key())
         )
+        if use_gemini_img:
+            checks, gem_err = _extract_image_claims_multilingual(
+                image_url=None if image_data_url else image_url,
+                image_data_url=image_data_url,
+            )
+        if not checks and (not use_gemini_img or gem_err):
+            checks = checker.fact_check_image_content(
+                image_url=None if image_data_url else image_url,
+                image_data_url=image_data_url,
+            )
         if checker.last_image_error:
             return {
                 "image_url": image_url,
@@ -5489,14 +5679,17 @@ def fact_check_url_input(
                         re.sub(r"^\[Image\]\s*", "", str(item.get("claim") or ""), flags=re.I),
                         seed_evidence,
                         not fast_mode,
-                    ): (id(item), str(item.get("claim") or ""))
+                        [str(item.get("original_text") or "")] if item.get("original_text") else None,
+                    ): (id(item), str(item.get("claim") or ""), str(item.get("original_text") or ""))
                     for item in image_claims
                 }
                 for fut in as_completed(futs):
-                    item_id, orig_claim = futs[fut]
+                    item_id, orig_claim, raw_orig_text = futs[fut]
                     new_item, raw_ev, _ = fut.result()
                     if orig_claim.startswith("[Image]") and not str(new_item["claim"]).startswith("[Image]"):
                         new_item["claim"] = f"[Image] {new_item['claim']}"
+                    if raw_orig_text:
+                        new_item["result"]["original_text"] = raw_orig_text
                     refined_map[item_id] = new_item
                     evidence_by_claim[_clean_search_query(new_item["claim"])] = raw_ev
             results = [refined_map.get(id(item), item) for item in results]

@@ -308,7 +308,7 @@ class FactCheckerApp {
                 const payload = { image_data_url: this.imageDataUrl };
                 const url = `${this.apiUrl}/fact-check-image`;
 
-                response = await fetch(url, {
+                response = await this.fetchWithTransientRetry(url, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload),
@@ -316,7 +316,7 @@ class FactCheckerApp {
                 });
             } else {
                 const payload = { ...this.buildPayload(text), fast: true };
-                response = await fetch(`${this.apiUrl}/fact-check`, {
+                response = await this.fetchWithTransientRetry(`${this.apiUrl}/fact-check`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload),
@@ -453,6 +453,24 @@ class FactCheckerApp {
             return 'Not enough credible reporting found to verify this claim yet.';
         }
         return 'Detailed summary is unavailable right now — review the cited sources below.';
+    }
+
+    async fetchWithTransientRetry(url, options, retries = 1) {
+        let lastError;
+        for (let attempt = 0; attempt <= retries; attempt++) {
+            try {
+                return await fetch(url, options);
+            } catch (err) {
+                lastError = err;
+                const msg = String((err && err.message) || '').toLowerCase();
+                const isTransient = msg.includes('load failed') || msg.includes('failed to fetch') || msg.includes('network error');
+                if ((err && err.name === 'AbortError') || !isTransient || attempt === retries) {
+                    throw err;
+                }
+                await new Promise(resolve => setTimeout(resolve, 250));
+            }
+        }
+        throw lastError;
     }
 
     normalizeClaimKey(text) {
@@ -1756,8 +1774,11 @@ class FactCheckerApp {
         if (lowerMsg.includes('api key') || lowerMsg.includes('unauthorized') || lowerMsg.includes('401')) {
             return "The system is experiencing configuration issues with the AI provider.";
         }
-        if (lowerMsg.includes('failed to fetch') || lowerMsg.includes('network error')) {
-            return "Unable to connect to the server. Please check your internet connection and try again.";
+        if (lowerMsg.includes('failed to fetch') || lowerMsg.includes('load failed') || lowerMsg.includes('network error')) {
+            return "Connection to the server was interrupted (often a temporary timeout). Please try again.";
+        }
+        if (lowerMsg.includes('timeout') || lowerMsg.includes('timed out')) {
+            return "The check took too long and timed out. Please try again.";
         }
         if (message.length > 150) {
             return "An unexpected error occurred while analyzing the claim. Please try again or rephrase your prompt.";

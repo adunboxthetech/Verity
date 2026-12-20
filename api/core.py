@@ -1,5 +1,7 @@
 import base64
 import datetime
+import email.utils
+import html as htmllib
 import ipaddress
 import json
 import os
@@ -7,6 +9,7 @@ import re
 import threading
 import time
 import unicodedata
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -15,6 +18,7 @@ from urllib import request as urllib_request
 from urllib.parse import (
     parse_qs,
     parse_qsl,
+    quote_plus,
     unquote,
     urlencode,
     urljoin,
@@ -23,6 +27,7 @@ from urllib.parse import (
 )
 
 import requests
+from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
 from readability import Document
 
@@ -38,8 +43,14 @@ GEMINI_API_KEY = _get_env_var_insensitive("GEMINI_API_KEY") or _get_env_var_inse
     "GOOGLE_API_KEY"
 )
 GEMINI_URL_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+GEMINI_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 GEMINI_PRIMARY_MODEL = "gemini-3.8-flash"
+GEMINI_DECISION_MODEL = "gemini-decision-2"
 GEMINI_FALLBACK_MODELS = ["gemini-3.5-flash-lite"]
+
+# Exa AI search (free-tier recurring $10/mo, no card)
+EXA_API_KEY = _get_env_var_insensitive("EXA_API_KEY")
+EXA_SEARCH_URL = "https://api.exa.ai/search"
 
 # Groq API configuration — primary provider (OpenAI-compatible, higher free-tier RPM)
 GROQ_API_KEY = _get_env_var_insensitive("GROQ_API_KEY")
@@ -114,13 +125,34 @@ GROQ_INTER_REQUEST_DELAY = 0.3  # Groq has higher RPM limits than Gemini
 GROQ_MAX_IMAGE_SIZE_BYTES = 4 * 1024 * 1024  # Groq limits base64 images to 4MB
 UPSTREAM_TIMEOUT_SECONDS = 25
 SEARCH_CACHE_TTL_SECONDS = 10 * 60
+FAST_NEWS_CACHE_TTL_SECONDS = 2 * 60
 EVIDENCE_PAGE_CACHE_TTL_SECONDS = 30 * 60
 SEARCH_CACHE_MAX_ITEMS = 256
 EVIDENCE_PAGE_CACHE_MAX_ITEMS = 256
+EXA_TIMEOUT_SECONDS = 4.0
+EXA_NEWS_UPGRADE_TIMEOUT_SECONDS = 4.5
+RSS_GOOGLE_TIMEOUT_SECONDS = 2.5
+RSS_BING_TIMEOUT_SECONDS = 2.0
+DECISION_TIMEOUT_SECONDS = 10.0
+GROQ_FAST_TIMEOUT_SECONDS = 10.0
+EXA_EXHAUSTED_COOLDOWN_SECONDS = 10 * 60
 
 _CACHE_LOCK = threading.RLock()
 _SEARCH_CACHE: Dict[Tuple[str, int], Tuple[float, List[Dict[str, str]]]] = {}
 _EVIDENCE_PAGE_CACHE: Dict[str, Tuple[float, Dict[str, str]]] = {}
+_THREAD_LOCAL = threading.local()
+_EXA_EXHAUSTED_UNTIL = 0.0
+
+
+def _get_http_session() -> requests.Session:
+    session = getattr(_THREAD_LOCAL, "http_session", None)
+    if session is None:
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        _THREAD_LOCAL.http_session = session
+    return session
 
 
 @dataclass
@@ -353,7 +385,8 @@ def _public_evidence_item(source: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     url = _normalize_source_url(str(source.get("url") or ""))
     if not url:
         return None
-    host = _source_host(url)
+    publisher_host = _clean_text(str(source.get("publisher_host") or ""))
+    host = publisher_host or _source_host(url)
     title = _clean_text(str(source.get("title") or host or "Source"))
     snippet = _truncate(_clean_text(str(source.get("snippet") or "")), 420)
     tier = _clean_text(str(source.get("source_tier") or "unknown"))
@@ -382,6 +415,9 @@ def _public_evidence_item(source: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         item["published_at"] = published_at
     if fetched_at:
         item["fetched_at"] = fetched_at
+    provider = _clean_text(str(source.get("search_provider") or ""))
+    if provider:
+        item["search_provider"] = provider
     return item
 
 
@@ -389,7 +425,13 @@ def _evidence_profile(
     evidence: List[Dict[str, Any]], claim_domain: str
 ) -> Dict[str, Any]:
     sources = [item for item in evidence if isinstance(item, dict) and item.get("url")]
-    hosts = _dedupe([_source_host(str(item.get("url") or "")) for item in sources])
+    hosts = _dedupe(
+        [
+            _clean_text(str(item.get("host") or ""))
+            or _source_host(str(item.get("url") or ""))
+            for item in sources
+        ]
+    )
     strong_tiers = {"primary", "high", "reputable", "primary_if_verified"}
 
     def authority_score(item: Dict[str, Any]) -> int:
@@ -489,15 +531,34 @@ def _enrich_fact_check_results(
             for public_item in [_public_evidence_item(source)]
             if public_item
         ]
+        if not public_evidence and isinstance(result.get("evidence"), list):
+            # Preserve previously gathered public evidence (RSS publisher host,
+            # snippets, freshness metadata) when no replacement map entry exists.
+            public_evidence = [
+                existing_item
+                for existing_item in result["evidence"]
+                if isinstance(existing_item, dict)
+                and _normalize_source_url(str(existing_item.get("url") or ""))
+            ]
         if not public_evidence:
             public_evidence = _evidence_items_from_sources(
                 result.get("sources", []), claim_domain
             )
         result["claim_domain"] = claim_domain
         result["evidence"] = public_evidence[:MAX_WEB_EVIDENCE_SOURCES]
-        result["evidence_profile"] = _evidence_profile(
-            result["evidence"], claim_domain
-        )
+        profile = _evidence_profile(result["evidence"], claim_domain)
+        # Align the static domain-authority badge with Decision 2 relevance scoring
+        # so unrelated reputable domains never show "strong evidence".
+        d2_score_raw = result.get("evidence_quality_score")
+        if isinstance(d2_score_raw, (int, float)):
+            d2_score = float(d2_score_raw)
+            if profile["source_count"] == 0:
+                profile["quality"] = "missing"
+            elif result.get("policy_note") or d2_score < 0.85:
+                profile["quality"] = "limited"
+            elif d2_score < 1.35 and profile["quality"] == "strong":
+                profile["quality"] = "moderate"
+        result["evidence_profile"] = profile
         item["check_status"] = "checked"
         enriched.append(item)
     return enriched
@@ -659,6 +720,7 @@ def _source_authority_score(url: str, claim_domain: str) -> Tuple[int, str, str]
         },
         "science": {
             "nasa.gov",
+            "esa.int",
             "isro.gov.in",
             "nature.com",
             "science.org",
@@ -667,12 +729,18 @@ def _source_authority_score(url: str, claim_domain: str) -> Tuple[int, str, str]
         },
         "sports": {
             "espn.com",
+            "espncricinfo.com",
             "icc-cricket.com",
             "fifa.com",
             "nba.com",
             "nfl.com",
             "olympics.com",
             "worldathletics.org",
+            "bcci.tv",
+        },
+        "general_news": {
+            "imd.gov.in",
+            "newsonair.gov.in",
         },
     }
     official_contains = {
@@ -681,6 +749,8 @@ def _source_authority_score(url: str, claim_domain: str) -> Tuple[int, str, str]
             "deepmind.google",
             "googleblog.com",
             "blog.google",
+            "cloud.google.com",
+            "aistudio.google.com",
             "microsoft.com",
             "apple.com",
             "nvidia.com",
@@ -693,21 +763,75 @@ def _source_authority_score(url: str, claim_domain: str) -> Tuple[int, str, str]
         "apnews.com",
         "bbc.com",
         "bbc.co.uk",
+        "theguardian.com",
+        "nytimes.com",
+        "washingtonpost.com",
+        "wsj.com",
+        "cnn.com",
+        "aljazeera.com",
+        "npr.org",
+        "cnbc.com",
+        "cbsnews.com",
+        "nbcnews.com",
+        "politico.com",
         "thehindu.com",
         "indianexpress.com",
+        "hindustantimes.com",
         "indiatoday.in",
         "timesofindia.indiatimes.com",
         "economictimes.indiatimes.com",
         "livemint.com",
+        "business-standard.com",
+        "newindianexpress.com",
+        "deccanherald.com",
+        "theweek.in",
+        "telegraphindia.com",
+        "tribuneindia.com",
+        "dtnext.in",
+        "ptinews.com",
+        "aninews.in",
+        "ndtv.com",
+        "news18.com",
+        "firstpost.com",
+        "abplive.com",
+        "mid-day.com",
+        "moneycontrol.com",
+        "financialexpress.com",
+        "businesstoday.in",
         "cnbctv18.com",
+        "timesnownews.com",
+        "indiatvnews.com",
+        "scroll.in",
+        "thewire.in",
         "aajtak.in",
         "bangla.aajtak.in",
+        # Major Indian regional & language outlets
+        "anandabazar.com",
+        "eisamay.com",
+        "zee24ghanta.com",
+        "sangbadpratidin.in",
+        "bartamanpatrika.com",
+        "amarujala.com",
+        "jagran.com",
+        "bhaskar.com",
+        "manoramaonline.com",
+        "mathrubhumi.com",
+        "dinamalar.com",
+        "eenadu.net",
+        "sakshi.com",
+        "oneindia.com",
         "techcrunch.com",
         "theverge.com",
         "bloomberg.com",
         "ft.com",
+        "britannica.com",
+        "nature.com",
+        "sciencedaily.com",
+        "phys.org",
         # Major sports authorities — reputable regardless of claim domain
         "olympics.com",
+        "bcci.tv",
+        "espncricinfo.com",
         "espn.com",
         "worldathletics.org",
     }
@@ -3683,8 +3807,1291 @@ def _get_checker() -> Tuple[Optional[FactChecker], Optional[str]]:
         return None, str(exc)
 
 
-def fact_check_text_input(text: str) -> Tuple[Dict[str, Any], int]:
-    text = _clean_text(text)
+def _resolve_exa_api_key() -> str:
+    return (
+        _get_env_var_insensitive("EXA_API_KEY") or EXA_API_KEY or ""
+    ).strip()
+
+
+def _resolve_gemini_api_key() -> str:
+    return (
+        _get_env_var_insensitive("GEMINI_API_KEY")
+        or _get_env_var_insensitive("GOOGLE_API_KEY")
+        or GEMINI_API_KEY
+        or ""
+    ).strip()
+
+
+def _resolve_groq_api_key() -> str:
+    return (
+        _get_env_var_insensitive("GROQ_API_KEY") or GROQ_API_KEY or ""
+    ).strip()
+
+
+def _detect_news_locale(text: str) -> Tuple[str, str, str]:
+    """Return (hl, gl, ceid) for Google News RSS based on script."""
+    value = text or ""
+    if re.search(r"[\u0980-\u09FF]", value):
+        return ("bn-IN", "IN", "IN:bn")
+    if re.search(r"[\u0900-\u097F]", value):
+        return ("hi-IN", "IN", "IN:hi")
+    if re.search(r"[\u0B80-\u0BFF]", value):
+        return ("ta-IN", "IN", "IN:ta")
+    if re.search(r"[\u0C00-\u0C7F]", value):
+        return ("te-IN", "IN", "IN:te")
+    if re.search(r"[\u0C80-\u0CFF]", value):
+        return ("kn-IN", "IN", "IN:kn")
+    if re.search(r"[\u0D00-\u0D7F]", value):
+        return ("ml-IN", "IN", "IN:ml")
+    if re.search(r"[\u0A80-\u0AFF]", value):
+        return ("gu-IN", "IN", "IN:gu")
+    if re.search(r"[\u0A00-\u0A7F]", value):
+        return ("pa-IN", "IN", "IN:pa")
+    return ("en-IN", "IN", "IN:en")
+
+
+def _has_non_latin_indic_script(text: str) -> bool:
+    return bool(re.search(r"[\u0900-\u0D7F]", text or ""))
+
+
+def _is_time_sensitive_claim(text: str) -> bool:
+    value = _clean_text(text).lower()
+    if not value:
+        return False
+    if _has_non_latin_indic_script(value):
+        return True
+    current_year = str(datetime.date.today().year)
+    if current_year in value:
+        return True
+    return bool(
+        re.search(
+            r"\b(today|now|just|breaking|latest|recent|recently|minute|minutes|hour|hours|"
+            r"tonight|yesterday|morning|evening|currently|live|update|updated|ongoing|"
+            r"this week|this month|right now|derailed|crashed|collapsed|arrested|died|"
+            r"killed|injured|attacked|flooded|fire|blast|earthquake|cyclone|alert|"
+            r"resigned|appointed|announced|launched|started|began|begins|issued|"
+            r"released|hacked|fraud|breach|ban|banned|verdict|won|lost|scored|"
+            r"payment|payments|price|prices|rate|rates|stock|election|poll|result|results)\b",
+            value,
+        )
+    )
+
+
+def _is_local_or_regional_claim(text: str) -> bool:
+    value = _clean_text(text).lower()
+    if not value:
+        return False
+    if _has_non_latin_indic_script(value):
+        return True
+    return bool(
+        re.search(
+            r"\b(kolkata|calcutta|west bengal|bengal|howrah|siliguri|durgapur|asansol|"
+            r"delhi|mumbai|chennai|bengaluru|bangalore|hyderabad|pune|jaipur|lucknow|"
+            r"patna|guwahati|bhubaneswar|ahmedabad|kochi|chandigarh|ratnagiri|sonamarg|"
+            r"maharashtra|karnataka|tamil nadu|kerala|telangana|andhra|odisha|bihar|"
+            r"assam|gujarat|rajasthan|punjab|haryana|uttar pradesh|madhya pradesh|"
+            r"jharkhand|bhandar|yojana|scheme|district|station|village|rural|panchayat|"
+            r"municipal|municipality|corporation|ward|town|locality|block|tehsil|taluka|"
+            r"police|train|bus|metro|road|highway|school|college|hospital|weather|rain|"
+            r"fog|storm|power cut|electricity|water supply|local)\b",
+            value,
+        )
+    )
+
+
+def _looks_obviously_single_claim(text: str) -> bool:
+    """Fast heuristic to skip LLM routing/splitting for tiny single factual claims."""
+    cleaned = _clean_text(text)
+    if not cleaned:
+        return True
+    if "\n" in text or ";" in cleaned or "•" in cleaned or len(cleaned) > 180:
+        return False
+    words = cleaned.split()
+    if len(words) > 22:
+        return False
+    sentences = [s for s in re.split(r"[.!?।]+", cleaned) if s.strip()]
+    if len(sentences) > 1:
+        return False
+    if re.search(
+        r"(,\s*(?:and|but|while|yet|however|although|whereas|also|plus)\b|"
+        r"\b(?:and\s+(?:it|they|he|she|we|the|also|was|were|is|are|has|have|will)|"
+        r"however|whereas|although|moreover|furthermore|additionally)\b)",
+        cleaned,
+        flags=re.I,
+    ):
+        return False
+    return True
+
+
+def _parse_iso_pubdate(raw_date: str) -> str:
+    value = _clean_text(raw_date)
+    if not value:
+        return ""
+    try:
+        dt = email.utils.parsedate_to_datetime(value)
+        return (
+            dt.astimezone(datetime.timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+        )
+    except Exception:
+        return _normalize_date_value(value)
+
+
+def _score_and_tag_evidence(
+    items: List[Dict[str, str]], query: str
+) -> List[Dict[str, str]]:
+    """Deduplicate and attach authority metadata using publisher_host when present."""
+    claim_domain = _classify_claim_domain(query)
+    deduped: List[Dict[str, str]] = []
+    seen_urls = set()
+    seen_titles = set()
+    for item in items:
+        url = _normalize_source_url(item.get("url", ""))
+        if not url or _is_google_grounding_redirect(url):
+            continue
+        url_key = _source_key(url)
+        title_norm = re.sub(r"[^a-z0-9\u0900-\u0d7f]+", " ", (item.get("title") or "").lower()).strip()
+        if url_key in seen_urls:
+            continue
+        if title_norm and len(title_norm) >= 24 and title_norm in seen_titles:
+            continue
+        seen_urls.add(url_key)
+        if title_norm and len(title_norm) >= 24:
+            seen_titles.add(title_norm)
+
+        normalized = dict(item)
+        normalized["url"] = url
+        auth_target = normalized.get("publisher_url") or url
+        score, tier, notes = _source_authority_score(auth_target, claim_domain)
+        normalized["claim_domain"] = claim_domain
+        normalized["source_tier"] = tier
+        normalized["source_authority_score"] = str(score)
+        normalized["source_notes"] = notes
+        deduped.append(normalized)
+
+    indexed = list(enumerate(deduped))
+    indexed.sort(
+        key=lambda pair: (
+            int(pair[1].get("source_authority_score") or 0)
+            + (18 if pair[1].get("published_at") else 0)
+            + (10 if pair[1].get("snippet") else 0)
+            + (
+                sum(
+                    5
+                    for term in _extract_claim_terms(query)[:8]
+                    if term
+                    in (
+                        f"{pair[1].get('publisher_host', '')} "
+                        f"{pair[1].get('title', '')} "
+                        f"{pair[1].get('snippet', '')}"
+                    ).lower()
+                )
+            ),
+            -pair[0],
+        ),
+        reverse=True,
+    )
+    return [item for _, item in indexed]
+
+
+def _search_exa_sources(
+    query: str,
+    max_results: int = 5,
+    search_type: str = "lite",
+    category: Optional[str] = None,
+    timeout: float = EXA_TIMEOUT_SECONDS,
+    cache_ttl: int = SEARCH_CACHE_TTL_SECONDS,
+) -> List[Dict[str, str]]:
+    """Query Exa Search API using cached highlights only (no slow livecrawl)."""
+    global _EXA_EXHAUSTED_UNTIL
+    exa_key = _resolve_exa_api_key()
+    clean_query = _clean_search_query(query, max_chars=240)
+    if not exa_key or not clean_query:
+        return []
+    now = time.time()
+    if now < _EXA_EXHAUSTED_UNTIL:
+        return []
+
+    cache_tag = f"exa:{search_type}:{category or ''}:{clean_query}"
+    cache_key = (cache_tag, max_results)
+    with _CACHE_LOCK:
+        cached = _SEARCH_CACHE.get(cache_key)
+        if cached and now - cached[0] <= cache_ttl:
+            return [dict(item) for item in cached[1]]
+
+    payload: Dict[str, Any] = {
+        "query": clean_query,
+        "type": search_type,
+        "numResults": max_results,
+        "contents": {"highlights": {"maxCharacters": 500}},
+    }
+    if category:
+        payload["category"] = category
+
+    headers = {
+        "x-api-key": exa_key,
+        "Content-Type": "application/json",
+        "User-Agent": "Verity/1.0",
+    }
+    fetched_at = (
+        datetime.datetime.now(datetime.timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+    )
+    try:
+        resp = _get_http_session().post(
+            EXA_SEARCH_URL,
+            json=payload,
+            headers=headers,
+            timeout=timeout,
+        )
+        if resp.status_code == 402:
+            # Strict $0 protection: pause Exa calls when free credits run out.
+            _EXA_EXHAUSTED_UNTIL = time.time() + EXA_EXHAUSTED_COOLDOWN_SECONDS
+            return []
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+        items: List[Dict[str, str]] = []
+        for entry in data.get("results", []) or []:
+            if not isinstance(entry, dict):
+                continue
+            url = _normalize_source_url(str(entry.get("url") or ""))
+            if not url:
+                continue
+            highlights = entry.get("highlights") or []
+            snippet = _clean_text(
+                " ".join(str(h) for h in highlights if h)
+                if isinstance(highlights, list)
+                else str(highlights)
+            )
+            published_at = _clean_text(str(entry.get("publishedDate") or ""))
+            items.append(
+                {
+                    "url": url,
+                    "title": _clean_text(str(entry.get("title") or _source_host(url))),
+                    "snippet": _truncate(snippet, 500),
+                    "published_at": published_at[:19] if len(published_at) >= 19 else published_at,
+                    "fetched_at": fetched_at,
+                    "search_provider": f"exa_{search_type}",
+                }
+            )
+        ranked = _score_and_tag_evidence(items, clean_query)[:max_results]
+        with _CACHE_LOCK:
+            _SEARCH_CACHE[cache_key] = (now, [dict(item) for item in ranked])
+            _prune_caches(now)
+        return ranked
+    except Exception:
+        return []
+
+
+def _search_google_news_rss(
+    query: str,
+    max_results: int = 4,
+    timeout: float = RSS_GOOGLE_TIMEOUT_SECONDS,
+) -> List[Dict[str, str]]:
+    """Zero-cost, no-key Google News RSS search with script-based locale."""
+    clean_query = _clean_search_query(query, max_chars=180)
+    if not clean_query:
+        return []
+    hl, gl, ceid = _detect_news_locale(clean_query)
+    now = time.time()
+    cache_key = (f"rss:gn:{hl}:{clean_query}", max_results)
+    with _CACHE_LOCK:
+        cached = _SEARCH_CACHE.get(cache_key)
+        if cached and now - cached[0] <= FAST_NEWS_CACHE_TTL_SECONDS:
+            return [dict(item) for item in cached[1]]
+
+    rss_url = (
+        f"https://news.google.com/rss/search?q={quote_plus(clean_query)}"
+        f"&hl={hl}&gl={gl}&ceid={ceid}"
+    )
+    fetched_at = (
+        datetime.datetime.now(datetime.timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+    )
+    try:
+        resp = _get_http_session().get(
+            rss_url,
+            headers=DEFAULT_HEADERS,
+            timeout=timeout,
+        )
+        if resp.status_code != 200 or not resp.text:
+            return []
+        root = ET.fromstring(resp.text)
+        items: List[Dict[str, str]] = []
+        for node in root.findall("./channel/item")[: max_results * 2]:
+            link = _normalize_source_url(node.findtext("link", ""))
+            title = _clean_text(htmllib.unescape(node.findtext("title", "")))
+            if not link or not title:
+                continue
+            source_node = node.find("source")
+            publisher_name = _clean_text(source_node.text if source_node is not None and source_node.text else "")
+            publisher_url = _normalize_source_url(source_node.attrib.get("url", "")) if source_node is not None else ""
+            publisher_host = _source_host(publisher_url) if publisher_url else ""
+            desc_raw = htmllib.unescape(node.findtext("description", ""))
+            desc = _clean_text(re.sub(r"<[^>]+>", " ", desc_raw))
+            pub_iso = _parse_iso_pubdate(node.findtext("pubDate", ""))
+            if publisher_name and title.endswith(f" - {publisher_name}"):
+                title = title[: -(len(publisher_name) + 3)].strip()
+            snippet = desc if len(desc) > len(title) + 10 else f"{publisher_name}: {title}" if publisher_name else title
+            entry: Dict[str, str] = {
+                "url": link,
+                "title": title,
+                "snippet": _truncate(snippet, 420),
+                "published_at": pub_iso,
+                "fetched_at": fetched_at,
+                "search_provider": "google_news_rss",
+            }
+            if publisher_url:
+                entry["publisher_url"] = publisher_url
+            if publisher_host:
+                entry["publisher_host"] = publisher_host
+            items.append(entry)
+            if len(items) >= max_results:
+                break
+        with _CACHE_LOCK:
+            _SEARCH_CACHE[cache_key] = (now, [dict(item) for item in items])
+            _prune_caches(now)
+        return items
+    except Exception:
+        return []
+
+
+def _clean_text_preserve_lines(text: str) -> str:
+    """Normalize whitespace per line while keeping line boundaries for routing."""
+    normalized = unicodedata.normalize("NFKC", text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [" ".join(line.split()) for line in normalized.split("\n")]
+    return "\n".join(line for line in lines if line)
+
+
+def _unwrap_bing_news_rss_url(url: str) -> str:
+    """Decode Bing News RSS /news/apiclick.aspx redirect links to their target URL."""
+    if not url:
+        return ""
+    try:
+        parsed = urlparse(url)
+        if "bing.com" in parsed.netloc.lower() and parsed.path.lower().startswith("/news/apiclick"):
+            target = parse_qs(parsed.query).get("url", [""])[0]
+            if re.match(r"^https?://", target, flags=re.I):
+                return target
+    except Exception:
+        return _unwrap_bing_url(url)
+    return _unwrap_bing_url(url)
+
+
+def _search_bing_news_rss(
+    query: str,
+    max_results: int = 4,
+    timeout: float = RSS_BING_TIMEOUT_SECONDS,
+) -> List[Dict[str, str]]:
+    """Zero-cost, no-key Bing News RSS search for minutes-old breaking coverage."""
+    clean_query = _clean_search_query(query, max_chars=160)
+    if not clean_query:
+        return []
+    now = time.time()
+    cache_key = (f"rss:bn:{clean_query}", max_results)
+    with _CACHE_LOCK:
+        cached = _SEARCH_CACHE.get(cache_key)
+        if cached and now - cached[0] <= FAST_NEWS_CACHE_TTL_SECONDS:
+            return [dict(item) for item in cached[1]]
+
+    rss_url = f"https://www.bing.com/news/search?q={quote_plus(clean_query)}&format=rss"
+    fetched_at = (
+        datetime.datetime.now(datetime.timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+    )
+    try:
+        resp = _get_http_session().get(
+            rss_url,
+            headers=DEFAULT_HEADERS,
+            timeout=timeout,
+        )
+        if resp.status_code != 200 or not resp.text:
+            return []
+        root = ET.fromstring(resp.text)
+        items: List[Dict[str, str]] = []
+        for node in root.findall("./channel/item")[: max_results * 2]:
+            raw_link = node.findtext("link", "")
+            link = _normalize_source_url(_unwrap_bing_news_rss_url(raw_link))
+            title = _clean_text(htmllib.unescape(node.findtext("title", "")))
+            if not link or not title:
+                continue
+            desc = _clean_text(re.sub(r"<[^>]+>", " ", htmllib.unescape(node.findtext("description", ""))))
+            pub_iso = _parse_iso_pubdate(node.findtext("pubDate", ""))
+            source_el = node.find("{http://www.bing.com/schema/news}Source")
+            publisher_name = _clean_text(source_el.text if source_el is not None and source_el.text else "")
+            snippet = desc or (f"{publisher_name}: {title}" if publisher_name else title)
+            items.append(
+                {
+                    "url": link,
+                    "title": title,
+                    "snippet": _truncate(snippet, 420),
+                    "published_at": pub_iso,
+                    "fetched_at": fetched_at,
+                    "search_provider": "bing_news_rss",
+                }
+            )
+            if len(items) >= max_results:
+                break
+        with _CACHE_LOCK:
+            _SEARCH_CACHE[cache_key] = (now, [dict(item) for item in items])
+            _prune_caches(now)
+        return items
+    except Exception:
+        return []
+
+
+def _gather_fast_evidence(
+    claim: str,
+    max_results: int = 6,
+    is_time_sensitive: Optional[bool] = None,
+    is_local: Optional[bool] = None,
+) -> List[Dict[str, str]]:
+    """Fast, strictly-$0 evidence retrieval: Exa lite + breaking/local RSS in parallel."""
+    clean_claim = _clean_search_query(claim, max_chars=240)
+    if not clean_claim:
+        return []
+    if is_time_sensitive is None:
+        is_time_sensitive = _is_time_sensitive_claim(clean_claim)
+    if is_local is None:
+        is_local = _is_local_or_regional_claim(clean_claim)
+
+    exa_available = bool(_resolve_exa_api_key()) and time.time() >= _EXA_EXHAUSTED_UNTIL
+    use_rss = is_time_sensitive or is_local or not exa_available
+    exa_ttl = FAST_NEWS_CACHE_TTL_SECONDS if is_time_sensitive else SEARCH_CACHE_TTL_SECONDS
+
+    tasks: List[Tuple[str, Any]] = []
+    if exa_available:
+        tasks.append(
+            (
+                "exa",
+                lambda: _search_exa_sources(
+                    clean_claim,
+                    max_results=5,
+                    search_type="lite",
+                    cache_ttl=exa_ttl,
+                ),
+            )
+        )
+    if use_rss:
+        tasks.append(("gn", lambda: _search_google_news_rss(clean_claim, max_results=4)))
+        tasks.append(("bn", lambda: _search_bing_news_rss(clean_claim, max_results=4)))
+
+    combined: List[Dict[str, str]] = []
+    if tasks:
+        with ThreadPoolExecutor(max_workers=len(tasks)) as executor:
+            futures = [executor.submit(fn) for _, fn in tasks]
+            for future in as_completed(futures):
+                try:
+                    combined.extend(future.result() or [])
+                except Exception:
+                    pass
+
+    # If Exa-only missed on a non-breaking claim, pull free RSS feeds before giving up.
+    if not use_rss and len(combined) < 2:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            f_gn = executor.submit(_search_google_news_rss, clean_claim, 4)
+            f_bn = executor.submit(_search_bing_news_rss, clean_claim, 4)
+            for fut in (f_gn, f_bn):
+                try:
+                    combined.extend(fut.result() or [])
+                except Exception:
+                    pass
+
+    # Emergency snippet-only fallback (skipping DDG 202 and Yahoo 500 scrapers).
+    if len(combined) < 2:
+        try:
+            combined.extend(_search_bing_sources(clean_claim, max_results=4))
+        except Exception:
+            pass
+
+    return _score_and_tag_evidence(combined, clean_claim)[:max_results]
+
+
+def _call_gemini_decisions(
+    input_text: str,
+    questions: Dict[str, Any],
+    timeout: float = DECISION_TIMEOUT_SECONDS,
+) -> Optional[Dict[str, Any]]:
+    """Call Gemini Decision 2 (/v1beta/decisions) — free tier, zero output tokens."""
+    gemini_key = _resolve_gemini_api_key()
+    if not gemini_key:
+        return None
+    payload = {
+        "model": GEMINI_DECISION_MODEL,
+        "input": input_text,
+        "questions": questions,
+    }
+    headers = {
+        "x-goog-api-key": gemini_key,
+        "Content-Type": "application/json",
+    }
+    try:
+        resp = _get_http_session().post(
+            GEMINI_DECISIONS_URL,
+            json=payload,
+            headers=headers,
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        answers = data.get("answers")
+        return answers if isinstance(answers, dict) else None
+    except Exception:
+        return None
+
+
+def _looks_obviously_multi_claim(text: str) -> bool:
+    """Skip the ~260ms complexity router when input clearly has multiple facts."""
+    cleaned = _clean_text(text)
+    if not cleaned:
+        return False
+    if "\n" in text or ";" in cleaned or "•" in cleaned:
+        return True
+    sentences = [s for s in re.split(r"[.!?।]+", cleaned) if s.strip()]
+    if len(sentences) >= 2:
+        return True
+    if len(cleaned) >= 120 and re.search(
+        r"(,\s*(?:and|but|while|whereas|also|plus)\b|"
+        r"\b(?:and\s+(?:it|they|he|she|we|also)\b))",
+        cleaned,
+        flags=re.I,
+    ):
+        return True
+    return False
+
+
+def _call_groq_fast_json(
+    prompt: str,
+    reasoning_effort: Optional[str] = "low",
+    timeout: float = GROQ_FAST_TIMEOUT_SECONDS,
+    model: str = GROQ_FALLBACK_TEXT_MODEL,
+    reasoning_format: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Call a fast Groq model in JSON mode (defaults to openai/gpt-oss-20b)."""
+    groq_key = _resolve_groq_api_key()
+    if not groq_key:
+        return None
+    payload: Dict[str, Any] = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "response_format": {"type": "json_object"},
+    }
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
+    if reasoning_format:
+        payload["reasoning_format"] = reasoning_format
+    headers = {
+        "Authorization": f"Bearer {groq_key}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "Verity/1.0 (+https://veritycheck.vercel.app)",
+    }
+    try:
+        resp = _get_http_session().post(
+            GROQ_URL_BASE,
+            json=payload,
+            headers=headers,
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            return None
+        content = resp.json()["choices"][0]["message"]["content"]
+        parsed = _try_parse_json_block(content)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _call_gemini_fast_json(
+    prompt: str,
+    timeout: float = 12.0,
+) -> Optional[Dict[str, Any]]:
+    """Non-grounded Gemini Flash-Lite JSON helper for Gemini-only setups."""
+    gemini_key = _resolve_gemini_api_key()
+    if not gemini_key:
+        return None
+    model = GEMINI_FALLBACK_MODELS[0] if GEMINI_FALLBACK_MODELS else GEMINI_PRIMARY_MODEL
+    url = f"{GEMINI_URL_BASE}/{model}:generateContent"
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"response_mime_type": "application/json"},
+    }
+    headers = {
+        "x-goog-api-key": gemini_key,
+        "Content-Type": "application/json",
+    }
+    try:
+        resp = _get_http_session().post(
+            url,
+            json=payload,
+            headers=headers,
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            return None
+        candidates = resp.json().get("candidates", [])
+        if not candidates or not isinstance(candidates[0], dict):
+            return None
+        parts = candidates[0].get("content", {}).get("parts", [])
+        text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+        parsed = _try_parse_json_block(text)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _split_claims_fast(text: str, max_claims: int = MAX_CLAIMS) -> List[str]:
+    """Split nuanced/multi-claim text via Groq (Qwen/gpt-oss-20b) or Gemini Flash-Lite."""
+    clipped = _truncate(_clean_text_preserve_lines(text), 6000)
+    if not clipped:
+        return []
+    prompt = (
+        f"Split the text into up to {max_claims} distinct, atomic factual claims (one simple verifiable fact per string). "
+        "Preserve EXACT names, numbers, dates, locations, currencies, and original language. "
+        "Do not split trivial geographic facts like 'X is in Y' or standalone date fragments into separate claims. "
+        "Do not invent claims. "
+        'Return ONLY JSON: {"claims": ["..."]}. If there are no verifiable claims, return {"claims": []}.\n\n'
+        f"Text: {clipped}"
+    )
+    parsed: Optional[Dict[str, Any]] = None
+    if _resolve_groq_api_key():
+        # Qwen 3.8 27B is ~2.5-3.7x faster than gpt-oss-20b for atomic claim splitting.
+        parsed = _call_groq_fast_json(
+            prompt,
+            reasoning_effort=None,
+            timeout=8.0,
+            model=GROQ_VISION_MODEL,
+            reasoning_format="hidden",
+        )
+        if not (isinstance(parsed, dict) and isinstance(parsed.get("claims"), list)):
+            parsed = _call_groq_fast_json(prompt, reasoning_effort=None, timeout=12.0)
+    if not (isinstance(parsed, dict) and isinstance(parsed.get("claims"), list)):
+        parsed = _call_gemini_fast_json(prompt, timeout=12.0)
+    if isinstance(parsed, dict) and isinstance(parsed.get("claims"), list):
+        # Preserve a valid empty list when the splitter detects no factual claims.
+        claims = [_clean_text(str(c)) for c in parsed["claims"] if _clean_text(str(c))]
+        return _dedupe(claims)[:max_claims]
+    return [_truncate(_clean_text(clipped), 400)]
+
+
+def _extract_claims_for_fast_path(
+    text: str, max_claims: int = MAX_CLAIMS
+) -> Tuple[List[str], bool]:
+    """Return (claims, skipped_split). Short simple claims skip both router and splitter."""
+    structured = _clean_text_preserve_lines(text)
+    cleaned = _clean_text(structured)
+    if not cleaned:
+        return [], True
+    if _looks_obviously_single_claim(structured):
+        return [cleaned], True
+
+    # Obviously multi-claim inputs go straight to the fast splitter (saves ~260ms).
+    if _looks_obviously_multi_claim(structured):
+        claims = _split_claims_fast(structured, max_claims=max_claims)
+        return claims, False
+
+    # Ambiguous middle ground: fast ~260ms Decision 2 check before splitting.
+    answers = _call_gemini_decisions(
+        f"User input: {_truncate(cleaned, 3000)}",
+        {
+            "complexity": {
+                "type": "choice",
+                "instructions": "Classify whether this input is a single self-contained factual claim or contains multiple independently verifiable facts.",
+                "criteria": {
+                    "SIMPLE_SINGLE": "One self-contained factual assertion.",
+                    "MULTI_CLAIM": "Two or more distinct facts, numbers, dates, or assertions that could be individually true or false.",
+                },
+            },
+            "is_multi_claim": {
+                "type": "noul",
+                "instructions": "Does this text contain more than one independently verifiable factual claim?",
+            },
+        },
+        timeout=6.0,
+    )
+    if answers:
+        comp = answers.get("complexity", {})
+        multi = answers.get("is_multi_claim", {})
+        if (
+            comp.get("choice") == "SIMPLE_SINGLE"
+            and float(multi.get("noul", 0.0)) < 0.55
+            and len(cleaned) <= 320
+        ):
+            return [cleaned], True
+
+    claims = _split_claims_fast(cleaned, max_claims=max_claims)
+    return claims, False
+
+
+def _normalize_decision_verdict(raw: str) -> str:
+    value = str(raw or "").strip().upper().replace("_", " ")
+    if value in {
+        "TRUE",
+        "FALSE",
+        "PARTIALLY TRUE",
+        "INSUFFICIENT EVIDENCE",
+        "UNVERIFIABLE",
+    }:
+        return value
+    return "INSUFFICIENT EVIDENCE"
+
+
+def _build_fast_placeholder_explanation(
+    verdict: str,
+    evidence_items: List[Dict[str, Any]],
+    policy_note: str = "",
+    is_time_sensitive: bool = False,
+    is_local: bool = False,
+) -> str:
+    if policy_note:
+        return policy_note
+    hosts = _dedupe(
+        [
+            _clean_text(str(item.get("host") or ""))
+            or _source_host(str(item.get("url") or ""))
+            for item in evidence_items
+        ]
+    )[:3]
+    if verdict in {"INSUFFICIENT EVIDENCE", "UNVERIFIABLE"} and not hosts:
+        if is_time_sensitive or is_local:
+            return (
+                "No credible reporting found yet — this may be too recent or local "
+                "to verify. Absence of coverage does not mean the claim is false."
+            )
+        return "No reliable sources found yet to confirm or deny this claim."
+    if hosts:
+        return f"Checked {len(evidence_items)} sources ({', '.join(hosts)}). Generating summary…"
+    return "Evaluating available evidence…"
+
+
+def _evaluate_claim_with_decision2(
+    claim: str,
+    evidence_items: List[Dict[str, Any]],
+    is_time_sensitive: bool,
+    is_local: bool,
+) -> Optional[Dict[str, Any]]:
+    now_utc = (
+        datetime.datetime.now(datetime.timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+    )
+    compact_evidence = [
+        {
+            "host": item.get("host") or _source_host(item.get("url", "")),
+            "tier": item.get("tier", "unknown"),
+            "title": item.get("title", ""),
+            "published_at": item.get("published_at", ""),
+            "snippet": item.get("snippet", "")[:420],
+        }
+        for item in evidence_items[:6]
+    ]
+    input_text = (
+        f"Current UTC time: {now_utc}\n"
+        f"Time-sensitive claim: {is_time_sensitive}\n"
+        f"Local/regional claim: {is_local}\n"
+        f"Claim: {claim}\n\n"
+        f"Retrieved evidence:\n{json.dumps(compact_evidence, ensure_ascii=False)}"
+    )
+    questions = {
+        "verdict": {
+            "type": "choice",
+            "instructions": (
+                "Based ONLY on the retrieved evidence, determine the verdict. "
+                "CRITICAL: Absence of global or major-media coverage is NEVER FALSE. "
+                "Mark FALSE only when credible evidence directly contradicts the claim. "
+                "For local or regional news, established regional newspapers, wire services, "
+                "and official municipal/state/weather/police sources count as credible evidence. "
+                "If coverage is missing, stale, too early, or only uncorroborated social/blog noise, "
+                "choose INSUFFICIENT_EVIDENCE."
+            ),
+            "criteria": {
+                "TRUE": "Credible evidence directly confirms the claim.",
+                "FALSE": "Credible evidence directly contradicts or refutes the claim.",
+                "PARTIALLY_TRUE": "Core claim is partly confirmed but contains inaccurate details, numbers, dates, or framing.",
+                "INSUFFICIENT_EVIDENCE": "Evidence is missing, stale, indirect, or uncorroborated — cannot confirm or refute yet.",
+                "UNVERIFIABLE": "The claim is an opinion, prediction, or cannot be checked with public sources.",
+            },
+        },
+        "evidence_quality": {
+            "type": "score",
+            "instructions": (
+                "Rate how directly and credibly the retrieved evidence addresses the exact claim "
+                "(treating established local/regional outlets and official agencies as credible for local claims)."
+            ),
+            "criteria": [
+                "Irrelevant, empty, or wrong topic/entity",
+                "Weak, indirect, stale, or single uncorroborated non-authoritative source",
+                "Direct confirmation or contradiction from credible primary, official, or reputable regional/national reporting",
+            ],
+        },
+        "sensitivity": {
+            "type": "choice",
+            "instructions": "Classify the misinformation risk and harm sensitivity of this claim.",
+            "criteria": {
+                "LOW": "Everyday civic, weather, sports, entertainment, or harmless local update.",
+                "MEDIUM": "General news, business, politics, local crime, or institutional announcement.",
+                "HIGH": "Medical/health advice, financial/scam/payment rumor, legal accusation, emergency/violence/riot, election claim, or viral government-scheme rumor.",
+            },
+        },
+        "freshness_fit": {
+            "type": "noul",
+            "instructions": (
+                "Do the retrieved sources match the time window stated or implied by the claim "
+                "(relative to the current UTC time)? Answer no if the claim is about something happening today/just now and sources are outdated."
+            ),
+        },
+        "location_match": {
+            "type": "noul",
+            "instructions": (
+                "Do the retrieved sources refer to the exact same person, entity, city/district/state, "
+                "scheme, or event named in the claim?"
+            ),
+        },
+    }
+    answers = _call_gemini_decisions(input_text, questions)
+    if not answers:
+        return None
+
+    v_obj = answers.get("verdict") or {}
+    q_obj = answers.get("evidence_quality") or {}
+    s_obj = answers.get("sensitivity") or {}
+    f_obj = answers.get("freshness_fit") or {}
+    l_obj = answers.get("location_match") or {}
+
+    verdict = _normalize_decision_verdict(v_obj.get("choice", "INSUFFICIENT_EVIDENCE"))
+    confidence_raw = float(v_obj.get("confidence", 0.5))
+    quality_score = float(q_obj.get("score", 0.0))
+    sensitivity = str(s_obj.get("choice", "MEDIUM")).lower()
+    if sensitivity not in {"low", "medium", "high"}:
+        sensitivity = "medium"
+    freshness_fit = float(f_obj.get("noul", 1.0))
+    location_match = float(l_obj.get("noul", 1.0))
+    policy_note = ""
+
+    strong_tiers = {"primary", "high", "reputable", "primary_if_verified"}
+    credible_hosts = {
+        _clean_text(str(item.get("host") or ""))
+        for item in evidence_items
+        if str(item.get("tier") or "").lower() in strong_tiers
+        or int(item.get("authority_score") or 0) >= 60
+    }
+    credible_hosts.discard("")
+    has_primary = any(
+        str(item.get("tier") or "").lower() == "primary"
+        or int(item.get("authority_score") or 0) >= 85
+        for item in evidence_items
+    )
+
+    # Sensitivity-aware guardrails: never falsely debunk missing local news,
+    # and never amplify uncorroborated high-sensitivity rumors.
+    if evidence_items and location_match < 0.35 and verdict in {
+        "TRUE",
+        "FALSE",
+        "PARTIALLY TRUE",
+    }:
+        verdict = "INSUFFICIENT EVIDENCE"
+        policy_note = (
+            "Available sources appear to cover a different place, entity, or event — "
+            "not enough matching evidence to verify this claim."
+        )
+    elif is_time_sensitive and freshness_fit < 0.35 and verdict in {
+        "TRUE",
+        "FALSE",
+        "PARTIALLY TRUE",
+    }:
+        verdict = "INSUFFICIENT EVIDENCE"
+        policy_note = (
+            "Available sources appear older than the event claimed — "
+            "it may be too recent to confirm or refute yet."
+        )
+    elif verdict == "FALSE" and quality_score < 0.85:
+        verdict = "INSUFFICIENT EVIDENCE"
+        policy_note = (
+            "No credible reporting found to refute this yet — "
+            "absence of coverage does not mean a local or recent claim is false."
+        )
+    elif (
+        sensitivity == "high"
+        and verdict == "TRUE"
+        and not (has_primary or len(credible_hosts) >= 2)
+    ):
+        verdict = "INSUFFICIENT EVIDENCE"
+        policy_note = (
+            "This is a high-sensitivity claim and needs official confirmation "
+            "or at least two independent credible sources before marking it verified."
+        )
+
+    confidence = max(1, min(100, round(confidence_raw * 100)))
+    if policy_note:
+        confidence = min(confidence, 65)
+
+    return {
+        "verdict": verdict,
+        "confidence": confidence,
+        "sensitivity": sensitivity,
+        "evidence_quality_score": round(quality_score, 2),
+        "freshness_fit": round(freshness_fit, 2),
+        "location_match": round(location_match, 2),
+        "policy_note": policy_note,
+    }
+
+
+def _evaluate_claim_with_groq_fallback(
+    claim: str, evidence_items: List[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Fallback verdict scorer via Groq gpt-oss-20b (low reasoning) if Decision 2 fails."""
+    prompt = (
+        "Based ONLY on the evidence below, fact-check this claim. "
+        "Absence of major-media coverage is NEVER FALSE — mark INSUFFICIENT EVIDENCE instead. "
+        "Mark FALSE only if credible evidence directly contradicts the claim. "
+        'Return ONLY JSON: {"verdict":"TRUE|FALSE|PARTIALLY TRUE|INSUFFICIENT EVIDENCE|UNVERIFIABLE","confidence":75,"explanation":"1-2 sentences citing source domains"}.\n'
+        f"Claim: {claim}\n"
+        f"Evidence: {json.dumps(evidence_items[:5], ensure_ascii=False)}"
+    )
+    parsed = _call_groq_fast_json(prompt, reasoning_effort="low", timeout=10.0)
+    if parsed:
+        return {
+            "verdict": _normalize_decision_verdict(parsed.get("verdict", "")),
+            "confidence": _coerce_confidence(parsed.get("confidence", 60), 60),
+            "explanation": _clean_text(str(parsed.get("explanation") or "")),
+            "sensitivity": "medium",
+            "evidence_quality_score": 0.0,
+            "freshness_fit": 1.0,
+            "location_match": 1.0,
+            "policy_note": "",
+        }
+    return {
+        "verdict": "INSUFFICIENT EVIDENCE",
+        "confidence": 0,
+        "explanation": "Could not reach the verification model. Please try again in a moment.",
+        "sensitivity": "medium",
+        "evidence_quality_score": 0.0,
+        "freshness_fit": 1.0,
+        "location_match": 1.0,
+        "policy_note": "",
+    }
+
+
+def _build_fallback_explanation(
+    verdict: str,
+    evidence_items: List[Dict[str, Any]],
+    policy_note: str = "",
+    is_time_sensitive: bool = False,
+    is_local: bool = False,
+) -> str:
+    if policy_note:
+        return policy_note
+    if not evidence_items:
+        if is_time_sensitive or is_local:
+            return (
+                "No credible reporting found yet — this may be too recent or local "
+                "to verify. Absence of coverage does not mean the claim is false."
+            )
+        return "No reliable sources found to confirm or deny this claim."
+    top = evidence_items[:2]
+    parts = []
+    for item in top:
+        host = item.get("host") or _source_host(str(item.get("url") or "")) or "a source"
+        title = _truncate(_clean_text(str(item.get("title") or "")), 100)
+        parts.append(f"{host} ({title})" if title else host)
+    joined = " and ".join(parts)
+    if verdict == "TRUE":
+        return f"Confirmed by {joined}."
+    if verdict == "FALSE":
+        return f"Contradicted by reporting from {joined}."
+    if verdict == "PARTIALLY TRUE":
+        return f"Partially supported by {joined}, though key details differ."
+    return f"Checked {joined}, but evidence is not yet conclusive."
+
+
+def explain_single_claim_fast(
+    claim: str,
+    verdict: str,
+    evidence_items: List[Dict[str, Any]],
+    sensitivity: str = "medium",
+    is_time_sensitive: bool = False,
+    is_local: bool = False,
+    policy_note: str = "",
+) -> str:
+    """Generate a concise 1-2 sentence explanation via Groq gpt-oss-20b (reasoning=low)."""
+    if not evidence_items:
+        return _build_fallback_explanation(
+            verdict, evidence_items, policy_note, is_time_sensitive, is_local
+        )
+    compact = [
+        {
+            "host": item.get("host") or _source_host(str(item.get("url") or "")),
+            "title": _truncate(str(item.get("title") or ""), 140),
+            "published_at": str(item.get("published_at") or ""),
+            "snippet": _truncate(str(item.get("snippet") or ""), 380),
+        }
+        for item in evidence_items[:4]
+        if isinstance(item, dict)
+    ]
+    note_line = f"Safety note: {policy_note}\n" if policy_note else ""
+    prompt = (
+        f"Verdict is already determined as: {verdict} (sensitivity: {sensitivity}).\n"
+        f"{note_line}"
+        "Write 1-2 concise, neutral sentences explaining why based ONLY on the evidence below. "
+        "Cite source domains/hosts that appear in the evidence. "
+        "Do NOT contradict the verdict, do NOT invent URLs, and never mention knowledge cutoffs or training data.\n"
+        'Return ONLY JSON: {"explanation":"..."}\n'
+        f"Claim: {claim}\n"
+        f"Evidence: {json.dumps(compact, ensure_ascii=False)}"
+    )
+    parsed = _call_groq_fast_json(prompt, reasoning_effort="low", timeout=8.0)
+    if parsed and isinstance(parsed.get("explanation"), str) and parsed["explanation"].strip():
+        return _clean_text(parsed["explanation"])
+    return _build_fallback_explanation(
+        verdict, evidence_items, policy_note, is_time_sensitive, is_local
+    )
+
+
+MAX_EXPLAIN_CLAIMS = MAX_CLAIMS + MAX_IMAGES_TO_ANALYZE * MAX_IMAGE_CLAIMS
+
+
+def explain_claims_batch(claims_payload: Any) -> Tuple[Dict[str, Any], int]:
+    """Second step of progressive UI: generate Groq low explanations without extra searches."""
+    if not isinstance(claims_payload, list) or not claims_payload:
+        return {"error": "Provide a non-empty claims list."}, 400
+    t0 = time.perf_counter()
+    items = claims_payload[:MAX_EXPLAIN_CLAIMS]
+
+    def _run_one(entry: Dict[str, Any]) -> Dict[str, str]:
+        # Preserve original claim identity for browser matching; clip only model input.
+        raw_claim = _clean_text(str(entry.get("claim") or ""))
+        model_claim = _truncate(raw_claim, 500)
+        verdict = _normalize_decision_verdict(entry.get("verdict") or "")
+        sensitivity = str(entry.get("sensitivity") or "medium").lower()
+        if sensitivity not in {"low", "medium", "high"}:
+            sensitivity = "medium"
+        is_time_sensitive = bool(entry.get("is_time_sensitive"))
+        is_local = bool(entry.get("is_local"))
+        policy_note = _truncate(_clean_text(str(entry.get("policy_note") or "")), 260)
+        raw_ev = entry.get("evidence") if isinstance(entry.get("evidence"), list) else []
+        evidence = [
+            ev
+            for ev in raw_ev[:6]
+            if isinstance(ev, dict) and _normalize_source_url(str(ev.get("url") or ""))
+        ]
+        explanation = explain_single_claim_fast(
+            claim=model_claim,
+            verdict=verdict,
+            evidence_items=evidence,
+            sensitivity=sensitivity,
+            is_time_sensitive=is_time_sensitive,
+            is_local=is_local,
+            policy_note=policy_note,
+        )
+        return {"claim": raw_claim, "explanation": explanation}
+
+    valid_entries = [entry for entry in items if isinstance(entry, dict) and entry.get("claim")]
+    if not valid_entries:
+        return {"error": "No valid claims provided."}, 400
+
+    with ThreadPoolExecutor(max_workers=min(8, len(valid_entries))) as executor:
+        explanations = list(executor.map(_run_one, valid_entries))
+
+    return {
+        "explanations": explanations,
+        "timings_ms": {"explain_total": round((time.perf_counter() - t0) * 1000)},
+    }, 200
+
+
+def _verify_single_claim_fast(
+    claim: str,
+    seed_evidence: Optional[List[Dict[str, str]]] = None,
+    include_explanation: bool = True,
+) -> Tuple[Dict[str, Any], List[Dict[str, str]], Dict[str, Any]]:
+    t_claim = time.perf_counter()
+    is_time_sensitive = _is_time_sensitive_claim(claim)
+    is_local = _is_local_or_regional_claim(claim)
+
+    t_search = time.perf_counter()
+    raw_evidence = _gather_fast_evidence(
+        claim,
+        max_results=6,
+        is_time_sensitive=is_time_sensitive,
+        is_local=is_local,
+    )
+    if seed_evidence:
+        raw_evidence = _score_and_tag_evidence(
+            list(seed_evidence) + raw_evidence, claim
+        )[:8]
+    search_ms = round((time.perf_counter() - t_search) * 1000)
+
+    public_evidence = [
+        p for s in raw_evidence for p in [_public_evidence_item(s)] if p
+    ]
+
+    t_dec = time.perf_counter()
+    decision = _evaluate_claim_with_decision2(
+        claim, public_evidence, is_time_sensitive, is_local
+    )
+    used_news_upgrade = False
+    # Narrow auto-upgrade for fresh/breaking/local misses: catches ~5-min-old articles
+    # without paying Exa auto+news latency or cost on normal claims.
+    if (
+        decision is not None
+        and (is_time_sensitive or is_local)
+        and decision["evidence_quality_score"] < 1.0
+        and _resolve_exa_api_key()
+        and time.time() >= _EXA_EXHAUSTED_UNTIL
+    ):
+        upgraded = _search_exa_sources(
+            claim,
+            max_results=5,
+            search_type="auto",
+            category="news",
+            timeout=EXA_NEWS_UPGRADE_TIMEOUT_SECONDS,
+            cache_ttl=FAST_NEWS_CACHE_TTL_SECONDS,
+        )
+        if upgraded:
+            used_news_upgrade = True
+            raw_evidence = _score_and_tag_evidence(
+                upgraded + raw_evidence, claim
+            )[:8]
+            public_evidence = [
+                p for s in raw_evidence for p in [_public_evidence_item(s)] if p
+            ]
+            re_decision = _evaluate_claim_with_decision2(
+                claim, public_evidence, is_time_sensitive, is_local
+            )
+            if re_decision is not None:
+                decision = re_decision
+    decision_ms = round((time.perf_counter() - t_dec) * 1000)
+
+    if decision is None:
+        decision = _evaluate_claim_with_groq_fallback(claim, public_evidence)
+
+    verdict = decision["verdict"]
+    policy_note = decision.get("policy_note", "")
+    existing_exp = decision.get("explanation", "")
+    explain_ms = 0
+    explanation_pending = False
+    if include_explanation:
+        if existing_exp:
+            explanation = existing_exp
+        else:
+            t_exp = time.perf_counter()
+            explanation = explain_single_claim_fast(
+                claim=claim,
+                verdict=verdict,
+                evidence_items=public_evidence,
+                sensitivity=decision["sensitivity"],
+                is_time_sensitive=is_time_sensitive,
+                is_local=is_local,
+                policy_note=policy_note,
+            )
+            explain_ms = round((time.perf_counter() - t_exp) * 1000)
+    else:
+        explanation = existing_exp or _build_fast_placeholder_explanation(
+            verdict, public_evidence, policy_note, is_time_sensitive, is_local
+        )
+        explanation_pending = not bool(existing_exp)
+
+    sources = _dedupe_sources([item.get("url", "") for item in raw_evidence], MAX_WEB_EVIDENCE_SOURCES)
+    item = {
+        "claim": claim,
+        "result": {
+            "verdict": verdict,
+            "confidence": decision["confidence"],
+            "explanation": explanation,
+            "explanation_pending": explanation_pending,
+            "sources": sources,
+            "sensitivity": decision["sensitivity"],
+            "is_time_sensitive": is_time_sensitive,
+            "is_local": is_local,
+            "evidence_quality_score": decision["evidence_quality_score"],
+            "freshness_fit": decision["freshness_fit"],
+            "location_match": decision["location_match"],
+            "policy_note": policy_note,
+        },
+    }
+    timing = {
+        "search_ms": search_ms,
+        "decision_ms": decision_ms,
+        "explain_ms": explain_ms,
+        "news_upgrade": used_news_upgrade,
+        "total_ms": round((time.perf_counter() - t_claim) * 1000),
+    }
+    return item, raw_evidence, timing
+
+
+def _run_fast_text_pipeline(
+    text: str,
+    input_type: str = "text",
+    fast_mode: bool = False,
+    seed_evidence: Optional[List[Dict[str, str]]] = None,
+) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    t_split = time.perf_counter()
+    claims, skipped_split = _extract_claims_for_fast_path(text, max_claims=MAX_CLAIMS)
+    split_ms = round((time.perf_counter() - t_split) * 1000)
+
+    if not claims:
+        return {
+            "results": [],
+            "timings_ms": {
+                "split_ms": split_ms,
+                "skipped_split": skipped_split,
+                "total_ms": round((time.perf_counter() - t0) * 1000),
+            },
+            "skipped_split": skipped_split,
+        }
+
+    evidence_by_claim: Dict[str, List[Dict[str, Any]]] = {}
+    results: List[Dict[str, Any]] = []
+    claim_timings: List[Dict[str, Any]] = []
+
+    with ThreadPoolExecutor(max_workers=min(MAX_CLAIMS, len(claims))) as executor:
+        futures = [
+            executor.submit(
+                _verify_single_claim_fast,
+                claim,
+                seed_evidence,
+                not fast_mode,
+            )
+            for claim in claims
+        ]
+        for future in futures:
+            item, raw_ev, timing = future.result()
+            results.append(item)
+            evidence_by_claim[_clean_search_query(item["claim"])] = raw_ev
+            claim_timings.append(timing)
+
+    enriched = _enrich_fact_check_results(results, evidence_by_claim)
+    return {
+        "results": enriched,
+        "skipped_split": skipped_split,
+        "timings_ms": {
+            "split_ms": split_ms,
+            "skipped_split": skipped_split,
+            "claims": claim_timings,
+            "total_ms": round((time.perf_counter() - t0) * 1000),
+        },
+    }
+
+
+def _should_use_fast_pipeline() -> bool:
+    return bool(
+        _resolve_exa_api_key()
+        or _resolve_gemini_api_key()
+        or _resolve_groq_api_key()
+    )
+
+
+def fact_check_text_input(
+    text: str, fast_mode: bool = False
+) -> Tuple[Dict[str, Any], int]:
+    structured_text = _clean_text_preserve_lines(text)
+    text = _clean_text(structured_text)
     if not text:
         return {"error": "No text provided"}, 400
     if len(text) > MAX_TEXT_INPUT_CHARS:
@@ -3699,11 +5106,19 @@ def fact_check_text_input(text: str) -> Tuple[Dict[str, Any], int]:
             or "No API key configured (set GROQ_API_KEY and/or GEMINI_API_KEY)"
         }, 500
 
-    results = checker.fact_check_text_claims(text)
-    if results and hasattr(checker, "refine_results_with_web_evidence"):
-        results = checker.refine_results_with_web_evidence(results)
+    timings_ms: Optional[Dict[str, Any]] = None
+    if isinstance(checker, FactChecker) and _should_use_fast_pipeline():
+        pipeline = _run_fast_text_pipeline(
+            structured_text, input_type="text", fast_mode=fast_mode
+        )
+        results = pipeline["results"]
+        timings_ms = pipeline["timings_ms"]
     else:
-        results = _enrich_fact_check_results(results)
+        results = checker.fact_check_text_claims(text)
+        if results and hasattr(checker, "refine_results_with_web_evidence"):
+            results = checker.refine_results_with_web_evidence(results)
+        else:
+            results = _enrich_fact_check_results(results)
 
     response = {
         "original_text": text,
@@ -3713,7 +5128,18 @@ def fact_check_text_input(text: str) -> Tuple[Dict[str, Any], int]:
         ),
         "fact_check_results": results,
         "timestamp": time.time(),
+        "fast_mode": bool(fast_mode),
+        "explanations_pending": bool(
+            fast_mode
+            and any(
+                (item.get("result") or {}).get("explanation_pending")
+                for item in results
+                if isinstance(item, dict)
+            )
+        ),
     }
+    if timings_ms is not None:
+        response["timings_ms"] = timings_ms
     if checker.last_text_error and not results:
         response["analysis_error"] = checker.last_text_error
     return response, 200
@@ -3737,7 +5163,42 @@ def fact_check_image_input(
     results = checker.fact_check_image_content(
         image_url=image_url, image_data_url=image_data_url
     )
-    if results and hasattr(checker, "refine_results_with_web_evidence"):
+    if results and isinstance(checker, FactChecker) and _should_use_fast_pipeline():
+        seed = (
+            [
+                {
+                    "url": image_url,
+                    "title": "Submitted image",
+                    "snippet": "Image submitted by the user for fact-checking.",
+                }
+            ]
+            if image_url
+            else None
+        )
+        evidence_by_claim: Dict[str, List[Dict[str, Any]]] = {}
+        new_results: List[Dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=min(4, len(results))) as ex:
+            futs = [
+                (
+                    str(item.get("claim") or ""),
+                    ex.submit(
+                        _verify_single_claim_fast,
+                        re.sub(r"^\[Image\]\s*", "", str(item.get("claim") or ""), flags=re.I),
+                        seed,
+                        True,
+                    ),
+                )
+                for item in results
+                if isinstance(item, dict) and item.get("claim")
+            ]
+            for orig_claim, fut in futs:
+                new_item, raw_ev, _ = fut.result()
+                if orig_claim.startswith("[Image]") and not str(new_item["claim"]).startswith("[Image]"):
+                    new_item["claim"] = f"[Image] {new_item['claim']}"
+                new_results.append(new_item)
+                evidence_by_claim[_clean_search_query(new_item["claim"])] = raw_ev
+        results = _enrich_fact_check_results(new_results, evidence_by_claim)
+    elif results and hasattr(checker, "refine_results_with_web_evidence"):
         results = checker.refine_results_with_web_evidence(
             results,
             source_urls=[image_url] if image_url else None,
@@ -3823,7 +5284,9 @@ def _analyze_image_urls_with_queue(
     return results
 
 
-def fact_check_url_input(url: str) -> Tuple[Dict[str, Any], int]:
+def fact_check_url_input(
+    url: str, fast_mode: bool = False
+) -> Tuple[Dict[str, Any], int]:
     checker, checker_error = _get_checker()
     if checker is None:
         return {"error": checker_error or "No AI provider API key configured"}, 500
@@ -3832,7 +5295,9 @@ def fact_check_url_input(url: str) -> Tuple[Dict[str, Any], int]:
     if not is_valid_url(url):
         return {"error": "Invalid URL. Only http(s) URLs are supported."}, 400
 
+    t_url_start = time.perf_counter()
     content = extract_content_from_url(url)
+    extract_ms = round((time.perf_counter() - t_url_start) * 1000)
     text = content.get("text", "")
     title = content.get("title", "")
     image_urls = content.get("image_urls", [])
@@ -3840,16 +5305,38 @@ def fact_check_url_input(url: str) -> Tuple[Dict[str, Any], int]:
 
     results: List[Dict[str, Any]] = []
     text_analysis_error = ""
+    timings_ms: Optional[Dict[str, Any]] = None
+    use_fast = isinstance(checker, FactChecker) and _should_use_fast_pipeline()
+    seed_evidence = (
+        [
+            {
+                "url": url,
+                "title": title or "Original source",
+                "snippet": _truncate(text, 600),
+            }
+        ]
+        if text
+        else None
+    )
 
     should_analyze_text = bool(text) and (
         not image_urls or _has_substantial_article_text(text) or _has_claim_signal(text)
     )
     if should_analyze_text:
-        results.extend(checker.fact_check_text_claims(text))
-        text_analysis_error = checker.last_text_error
-        # Pause before any subsequent image analysis to avoid rate limits
-        if results and image_urls and hasattr(checker, "_rate_limit_pause"):
-            checker._rate_limit_pause()
+        if use_fast:
+            pipeline = _run_fast_text_pipeline(
+                text,
+                input_type="url",
+                fast_mode=fast_mode,
+                seed_evidence=seed_evidence,
+            )
+            results.extend(pipeline["results"])
+            timings_ms = {"extract_ms": extract_ms, **pipeline["timings_ms"]}
+        else:
+            results.extend(checker.fact_check_text_claims(text))
+            text_analysis_error = checker.last_text_error
+            if results and image_urls and hasattr(checker, "_rate_limit_pause"):
+                checker._rate_limit_pause()
 
     image_analysis_results: List[Dict[str, Any]] = []
     image_analysis_skipped_reason = ""
@@ -3870,7 +5357,38 @@ def fact_check_url_input(url: str) -> Tuple[Dict[str, Any], int]:
                         results.append(item)
 
     source_fallback = _clean_sources([url])
-    if results and hasattr(checker, "refine_results_with_web_evidence"):
+    if use_fast:
+        # Refine any image-derived claims through the fast Exa+RSS+Decision2 path.
+        image_claims = [
+            item
+            for item in results
+            if isinstance(item, dict)
+            and str(item.get("claim") or "").startswith("[Image]")
+            and not (item.get("result") or {}).get("sensitivity")
+        ]
+        if image_claims:
+            evidence_by_claim: Dict[str, List[Dict[str, Any]]] = {}
+            refined_map: Dict[int, Dict[str, Any]] = {}
+            with ThreadPoolExecutor(max_workers=min(4, len(image_claims))) as ex:
+                futs = {
+                    ex.submit(
+                        _verify_single_claim_fast,
+                        re.sub(r"^\[Image\]\s*", "", str(item.get("claim") or ""), flags=re.I),
+                        seed_evidence,
+                        not fast_mode,
+                    ): (id(item), str(item.get("claim") or ""))
+                    for item in image_claims
+                }
+                for fut in as_completed(futs):
+                    item_id, orig_claim = futs[fut]
+                    new_item, raw_ev, _ = fut.result()
+                    if orig_claim.startswith("[Image]") and not str(new_item["claim"]).startswith("[Image]"):
+                        new_item["claim"] = f"[Image] {new_item['claim']}"
+                    refined_map[item_id] = new_item
+                    evidence_by_claim[_clean_search_query(new_item["claim"])] = raw_ev
+            results = [refined_map.get(id(item), item) for item in results]
+            results = _enrich_fact_check_results(results, evidence_by_claim)
+    elif results and hasattr(checker, "refine_results_with_web_evidence"):
         results = checker.refine_results_with_web_evidence(
             results,
             source_urls=source_fallback,
@@ -3886,7 +5404,8 @@ def fact_check_url_input(url: str) -> Tuple[Dict[str, Any], int]:
             result["sources"] = _dedupe_sources(
                 _clean_sources(result.get("sources", [])) + source_fallback
             )
-    results = _enrich_fact_check_results(results)
+    if not use_fast:
+        results = _enrich_fact_check_results(results)
 
     response = {
         "original_text": text,
@@ -3902,7 +5421,18 @@ def fact_check_url_input(url: str) -> Tuple[Dict[str, Any], int]:
         "debug_image_urls": image_urls[:10],
         "image_analysis_results": image_analysis_results,
         "image_detection_info": image_detection_info,
+        "fast_mode": bool(fast_mode),
+        "explanations_pending": bool(
+            fast_mode
+            and any(
+                (item.get("result") or {}).get("explanation_pending")
+                for item in results
+                if isinstance(item, dict)
+            )
+        ),
     }
+    if timings_ms is not None:
+        response["timings_ms"] = timings_ms
     if text_analysis_error and not results:
         response["analysis_error"] = text_analysis_error
     if image_analysis_skipped_reason:
@@ -3976,9 +5506,10 @@ def _build_extension_context(payload: Dict[str, Any], text: str) -> str:
 def fact_check_extension_post_input(
     payload: Dict[str, Any]
 ) -> Tuple[Dict[str, Any], int]:
-    text = _clean_text(str(payload.get("text") or ""))
-    if len(text) > MAX_EXTENSION_TEXT_CHARS:
-        text = _truncate(text, MAX_EXTENSION_TEXT_CHARS)
+    raw_text = _clean_text_preserve_lines(str(payload.get("text") or ""))
+    if len(raw_text) > MAX_EXTENSION_TEXT_CHARS:
+        raw_text = _truncate(raw_text, MAX_EXTENSION_TEXT_CHARS)
+    text = _clean_text(raw_text)
     image_urls = _clean_extension_image_urls(payload.get("image_urls"))
     image_url = _normalize_source_url(str(payload.get("image_url") or ""))
     if image_url and not is_valid_url(image_url):
@@ -4012,11 +5543,32 @@ def fact_check_extension_post_input(
     image_analysis_error = ""
 
     if text:
-        context = _build_extension_context(payload, text)
-        results.extend(checker.fact_check_text_claims(context))
-        text_analysis_error = checker.last_text_error
-        if results and (image_url or screenshot_data_url):
-            checker._rate_limit_pause()
+        if isinstance(checker, FactChecker) and _should_use_fast_pipeline():
+            seed_ext = (
+                [
+                    {
+                        "url": source_fallback[0],
+                        "title": _clean_text(str(payload.get("title") or "")) or "Original post",
+                        "snippet": _truncate(text, 600),
+                    }
+                ]
+                if source_fallback
+                else None
+            )
+            results.extend(
+                _run_fast_text_pipeline(
+                    raw_text,
+                    input_type="extension",
+                    fast_mode=False,
+                    seed_evidence=seed_ext,
+                )["results"]
+            )
+        else:
+            context = _build_extension_context(payload, text)
+            results.extend(checker.fact_check_text_claims(context))
+            text_analysis_error = checker.last_text_error
+            if results and (image_url or screenshot_data_url):
+                checker._rate_limit_pause()
 
     should_analyze_image = bool(screenshot_data_url) and (
         not results or not _has_claim_signal(text)
@@ -4040,7 +5592,37 @@ def fact_check_extension_post_input(
         )
         image_analysis_error = checker.last_image_error
 
-    if results and hasattr(checker, "refine_results_with_web_evidence"):
+    if isinstance(checker, FactChecker) and _should_use_fast_pipeline():
+        unrefined = [
+            item
+            for item in results
+            if isinstance(item, dict)
+            and item.get("claim")
+            and not (item.get("result") or {}).get("sensitivity")
+        ]
+        if unrefined:
+            evidence_by_claim: Dict[str, List[Dict[str, Any]]] = {}
+            refined_map: Dict[int, Dict[str, Any]] = {}
+            with ThreadPoolExecutor(max_workers=min(4, len(unrefined))) as ex:
+                futs = {
+                    ex.submit(
+                        _verify_single_claim_fast,
+                        re.sub(r"^\[Image\]\s*", "", str(item.get("claim") or ""), flags=re.I),
+                        None,
+                        True,
+                    ): (id(item), str(item.get("claim") or ""))
+                    for item in unrefined
+                }
+                for fut in as_completed(futs):
+                    item_id, orig_claim = futs[fut]
+                    new_item, raw_ev, _ = fut.result()
+                    if orig_claim.startswith("[Image]") and not str(new_item["claim"]).startswith("[Image]"):
+                        new_item["claim"] = f"[Image] {new_item['claim']}"
+                    refined_map[item_id] = new_item
+                    evidence_by_claim[_clean_search_query(new_item["claim"])] = raw_ev
+            results = [refined_map.get(id(item), item) for item in results]
+            results = _enrich_fact_check_results(results, evidence_by_claim)
+    elif results and hasattr(checker, "refine_results_with_web_evidence"):
         results = checker.refine_results_with_web_evidence(
             results,
             source_urls=source_fallback,

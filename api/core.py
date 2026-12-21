@@ -5139,12 +5139,18 @@ def explain_single_claim_fast(
         if isinstance(item, dict)
     ]
     note_line = f"Safety note: {policy_note}\n" if policy_note else ""
-    verdict_guidance = (
-        "IMPORTANT: Clearly state BOTH what the evidence confirms AND the exact detail, "
-        "wording, number, date, or framing in the claim that is inaccurate, unsupported, or exaggerated.\n"
-        if verdict == "PARTIALLY TRUE"
-        else ""
-    )
+    if verdict == "PARTIALLY TRUE":
+        verdict_guidance = (
+            "IMPORTANT: Clearly state BOTH what the evidence confirms AND the exact detail, "
+            "wording, number, date, or framing in the claim that is inaccurate, unsupported, or exaggerated.\n"
+        )
+    elif verdict == "TRUE":
+        verdict_guidance = (
+            "If the claim uses informal headline framing or rounded/differing counts "
+            "compared to the sources, briefly note that nuance in one short clause without contradicting the TRUE verdict.\n"
+        )
+    else:
+        verdict_guidance = ""
     prompt = (
         f"Verdict is already determined as: {verdict} (sensitivity: {sensitivity}).\n"
         f"{note_line}"

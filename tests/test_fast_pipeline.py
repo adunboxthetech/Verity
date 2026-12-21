@@ -555,6 +555,23 @@ class FastPipelineTests(unittest.TestCase):
         # Time-sensitive results use the shorter TTL.
         self.assertEqual(core._result_cache_ttl(r1["fact_check_results"]), core.FAST_NEWS_CACHE_TTL_SECONDS)
 
+    def test_true_explanation_prompt_includes_nuance_note_guidance(self):
+        captured = {}
+
+        def fake_groq(prompt, **kwargs):
+            captured["prompt"] = prompt
+            return {"explanation": "Confirmed by apnews.com; reports describe shared carcass meat rather than a picnic."}
+
+        with patch("api.core._call_groq_fast_json", side_effect=fake_groq):
+            out = core.explain_single_claim_fast(
+                claim="A picnic with hippopotamus meat killed 5 in Kenya.",
+                verdict="TRUE",
+                evidence_items=[{"url": "https://apnews.com/story", "host": "apnews.com", "title": "Five die"}],
+            )
+        self.assertIn("briefly note that nuance", captured["prompt"])
+        self.assertIn("without contradicting the TRUE verdict", captured["prompt"])
+        self.assertIn("apnews.com", out)
+
 
 if __name__ == "__main__":
     unittest.main()

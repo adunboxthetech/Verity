@@ -379,6 +379,9 @@ h5,
 
 .floating-prompt .prompt-input {
     font-size: 1.15rem;
+    line-height: 24px;
+    min-height: 36px;
+    padding: 6px 0;
     letter-spacing: 0.01em;
     text-shadow: 0 0 12px rgba(244, 240, 231, 0.14);
     caret-color: var(--primary);
@@ -474,7 +477,6 @@ h5,
     display: flex;
     align-items: center;
     gap: 8px;
-    padding-bottom: 2px;
 }
 
 .icon-action-btn {
@@ -1390,7 +1392,9 @@ h5,
 
     .floating-prompt .prompt-input {
         font-size: 1rem;
-        line-height: 1.4;
+        line-height: 24px;
+        min-height: 40px;
+        padding: 8px 0;
         max-height: 120px;
         overflow-y: hidden;
     }

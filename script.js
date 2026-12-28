@@ -33,9 +33,11 @@ class FactCheckerApp {
         this.imageInput = document.getElementById('imageInput');
         this.imagePreview = document.getElementById('imagePreview');
         this.copyReportBtn = document.getElementById('copyReportBtn');
+        this.exportMenu = document.querySelector('.export-menu');
+        this.exportMenuBtn = document.getElementById('exportMenuBtn');
+        this.exportPopover = document.getElementById('exportPopover');
         this.downloadCardBtn = document.getElementById('downloadCardBtn');
         this.downloadReportBtn = document.getElementById('downloadReportBtn');
-        this.posterStyleSelect = document.getElementById('posterStyleSelect');
         this.ambientGradient = document.getElementById('ambientGradient');
         this.welcomeSection = document.getElementById('welcomeSection');
         this.mainScrollable = document.querySelector('.main-scrollable');
@@ -56,6 +58,39 @@ class FactCheckerApp {
         }
         if (this.copyReportBtn) {
             this.copyReportBtn.addEventListener('click', () => this.copyReport());
+        }
+        if (this.exportMenuBtn && this.exportPopover) {
+            this.exportMenuBtn.addEventListener('click', (e) => {
+                const shouldOpen = this.exportPopover.hidden;
+                const focusTarget = shouldOpen && e.detail === 0 ? 'first' : null;
+                this.setExportPopoverOpen(shouldOpen, { focusTarget });
+            });
+            this.exportMenuBtn.addEventListener('keydown', (e) => {
+                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    this.setExportPopoverOpen(true, { focusTarget: e.key === 'ArrowUp' ? 'last' : 'first' });
+                }
+            });
+            document.addEventListener('click', (e) => {
+                if (this.exportPopover.hidden || !this.exportMenu) return;
+                if (!this.exportMenu.contains(e.target)) {
+                    this.setExportPopoverOpen(false);
+                }
+            });
+            document.addEventListener('keydown', (e) => {
+                if (e.key === 'Escape' && !this.exportPopover.hidden) {
+                    const restoreFocus = Boolean(this.exportMenu && this.exportMenu.contains(document.activeElement));
+                    this.setExportPopoverOpen(false, { restoreFocus });
+                }
+            });
+            if (this.exportMenu) {
+                this.exportMenu.addEventListener('focusout', (e) => {
+                    if (this.exportPopover.hidden) return;
+                    if (e.relatedTarget && !this.exportMenu.contains(e.relatedTarget)) {
+                        this.setExportPopoverOpen(false);
+                    }
+                });
+            }
         }
         if (this.downloadCardBtn) {
             this.downloadCardBtn.addEventListener('click', () => this.downloadShareCard());
@@ -505,6 +540,8 @@ class FactCheckerApp {
     }
 
     handleClear() {
+        this.lastResult = null;
+        this.resultsContainer.replaceChildren();
         this.textInput.value = '';
         this.textInput.style.height = 'auto';
         this.textInput.style.color = ''; // Restore text color after magical transition
@@ -586,80 +623,23 @@ class FactCheckerApp {
         this.resultsContainer.innerHTML = '';
         this.lastResult = data;
         const resultItems = Array.isArray(data.fact_check_results) ? data.fact_check_results : [];
-        const hasBlockingError = Boolean((data.analysis_error || data.image_analysis_error) && resultItems.length === 0);
+        const blockingMessage = data.analysis_error || data.image_analysis_error;
+        const hasBlockingError = Boolean(blockingMessage && !resultItems.length);
         this.updateResultsHeader(hasBlockingError ? 'Check blocked' : 'Analysis Complete', resultItems.length > 0);
 
-        if (data.source_url && this.isSafeHttpUrl(data.source_url)) {
-            const safeSourceUrl = this.escapeAttribute(data.source_url);
-            const src = document.createElement('div');
-            src.className = 'source-banner';
-            src.innerHTML = `
-                <i class="fas fa-link"></i>
-                <span>Source:</span>
-                <a href="${safeSourceUrl}" target="_blank" rel="noopener">${this.escapeHtml(data.source_url)}</a>
-            `;
-            this.resultsContainer.appendChild(src);
-            if (data.source_title) {
-                const title = document.createElement('div');
-                title.style.margin = '6px 0 10px';
-                title.style.color = 'var(--muted)';
-                title.style.fontSize = '0.95rem';
-                title.innerHTML = `<i class="fas fa-file-lines"></i> <strong>Title:</strong> ${this.escapeHtml(data.source_title)}`;
-                this.resultsContainer.appendChild(title);
-            }
-            if (typeof data.images_detected === 'number' && data.images_detected >= 0) {
-                const imgInfo = document.createElement('div');
-                imgInfo.style.margin = '4px 0 12px';
-                imgInfo.style.color = 'var(--muted)';
-                imgInfo.style.fontSize = '0.9rem';
-
-                // Check if images were detected but not accessible
-                if (data.images_detected === 0 && data.image_detection_info && data.image_detection_info.image_detected) {
-                    imgInfo.innerHTML = `<i class="fas fa-image"></i> <strong>Images detected:</strong> Images found in this post, but they cannot be accessed directly from the URL.`;
-                    imgInfo.style.color = 'var(--warning)';
-                } else if (data.image_analysis_skipped_reason) {
-                    imgInfo.innerHTML = `<i class="fas fa-image"></i> <strong>Images detected:</strong> ${data.images_detected}. Visual analysis skipped.`;
-                } else if (data.image_analysis_error) {
-                    imgInfo.innerHTML = `<i class="fas fa-image"></i> <strong>Images detected:</strong> ${data.images_detected}. Visual analysis could not complete.`;
-                    imgInfo.style.color = 'var(--warning)';
-                } else {
-                    imgInfo.innerHTML = `<i class="fas fa-image"></i> <strong>Images detected:</strong> ${data.images_detected}. ${data.images_detected > 0 ? 'Visual content was considered in the analysis.' : 'No images detected.'}`;
-                }
-                this.resultsContainer.appendChild(imgInfo);
-
-                const imageMessage = data.image_analysis_error || data.image_detection_message || data.image_analysis_skipped_reason;
-                if (imageMessage) {
-                    const msgDiv = document.createElement('div');
-                    msgDiv.style.margin = '8px 0 12px';
-                    msgDiv.style.padding = '8px 12px';
-                    msgDiv.style.backgroundColor = data.image_analysis_skipped_reason ? 'var(--surface-subtle)' : 'var(--warning-bg)';
-                    msgDiv.style.border = data.image_analysis_skipped_reason ? '1px solid var(--glass-border)' : '1px solid var(--warning)';
-                    msgDiv.style.borderRadius = '6px';
-                    msgDiv.style.color = data.image_analysis_skipped_reason ? 'var(--muted)' : 'var(--warning)';
-                    msgDiv.style.fontSize = '0.9rem';
-                    const friendlyImageMsg = this.getFriendlyErrorMessage(imageMessage);
-                    msgDiv.innerHTML = `<i class="fas fa-info-circle"></i> ${this.escapeHtml(friendlyImageMsg)}`;
-                    this.resultsContainer.appendChild(msgDiv);
-                }
-            }
-            const selected = data.selected_image_url || (Array.isArray(data.debug_image_urls) && data.debug_image_urls.length ? data.debug_image_urls[0] : null);
-            if (selected && this.isSafeHttpUrl(selected)) {
-                const thumbWrap = document.createElement('div');
-                thumbWrap.style.margin = '6px 0 14px';
-                thumbWrap.innerHTML = `
-                    <div style="display:flex;align-items:center;gap:10px;">
-                        <img src="${this.escapeAttribute(selected)}" alt="Analyzed image" style="max-height:80px;border-radius:6px;border:1px solid var(--border);"/>
-                        <a href="${this.escapeAttribute(selected)}" target="_blank" rel="noopener" class="source-link">
-                            <i class="fas fa-up-right-from-square"></i> Open analyzed image
-                        </a>
-                    </div>
-                `;
-                this.resultsContainer.appendChild(thumbWrap);
-            }
+        const missingImages = data.images_detected === 0 && data.image_detection_info?.image_detected;
+        const imageNotice = data.image_analysis_error || data.image_detection_message ||
+            data.image_analysis_skipped_reason || (missingImages && 'Images in the post were inaccessible.');
+        if (imageNotice && !hasBlockingError) {
+            const note = document.createElement('p');
+            note.className = 'image-notice';
+            note.textContent = data.image_analysis_error
+                ? `Image analysis failed. ${this.getFriendlyErrorMessage(imageNotice)}`
+                : imageNotice;
+            this.resultsContainer.appendChild(note);
         }
 
-        const blockingMessage = data.analysis_error || data.image_analysis_error;
-        if (blockingMessage && resultItems.length === 0) {
+        if (hasBlockingError) {
             const msgDiv = document.createElement('div');
             msgDiv.className = 'analysis-error-card';
             msgDiv.setAttribute('role', 'alert');
@@ -668,31 +648,43 @@ class FactCheckerApp {
             this.resultsContainer.appendChild(msgDiv);
         }
 
-        const breakdownElement = hasBlockingError ? null : this.createClaimBreakdownElement(data.claim_breakdown);
-        if (breakdownElement) {
-            this.resultsContainer.appendChild(breakdownElement);
+        if (resultItems.length) {
+            const claims = resultItems.flatMap(item => this.extractSubClaims(item) || [item]);
+            this.renderClaims(claims);
+        }
+        const ignored = data.claim_breakdown?.ignored_claims;
+        const reasons = Array.isArray(ignored) ? ignored.map(item => item?.reason).filter(Boolean).join(' ') : '';
+        if (!hasBlockingError && (reasons || !resultItems.length)) {
+            const note = document.createElement('p');
+            note.className = reasons ? 'ignored-note' : 'empty-result';
+            note.textContent = reasons || 'No factual claims found to verify.';
+            this.resultsContainer.appendChild(note);
         }
 
-        if (resultItems.length === 0) {
-            const empty = document.createElement('p');
-            empty.className = 'empty-result';
-            empty.textContent = hasBlockingError ? 'No result is available because the analysis could not run.' : 'No factual claims found to verify.';
-            this.resultsContainer.appendChild(empty);
-        } else {
-            let allClaims = [];
-            resultItems.forEach((result) => {
-                const subClaims = this.extractSubClaims(result);
-                if (subClaims && subClaims.length > 0) {
-                    allClaims.push(...subClaims);
-                } else {
-                    allClaims.push(result);
-                }
-            });
-
-            allClaims.forEach((result, index) => {
-                const claimElement = this.createClaimElement(result, index + 1);
-                this.resultsContainer.appendChild(claimElement);
-            });
+        if (data.source_url && this.isSafeHttpUrl(data.source_url)) {
+            const source = document.createElement('details');
+            source.className = 'original-source';
+            source.open = !resultItems.length;
+            const title = data.source_title || new URL(data.source_url).hostname;
+            source.innerHTML = `
+                <summary>Submitted page · ${this.escapeHtml(title)}</summary>
+                <a href="${this.escapeAttribute(data.source_url)}" target="_blank" rel="noopener">${this.escapeHtml(data.source_url)}</a>
+            `;
+            if (typeof data.images_detected === 'number') {
+                const count = document.createElement('p');
+                count.textContent = `Images detected: ${data.images_detected}`;
+                source.appendChild(count);
+            }
+            const selected = data.selected_image_url || data.debug_image_urls?.[0];
+            if (selected && this.isSafeHttpUrl(selected)) {
+                const thumb = document.createElement('a');
+                thumb.href = selected;
+                thumb.target = '_blank';
+                thumb.rel = 'noopener';
+                thumb.innerHTML = `<img src="${this.escapeAttribute(selected)}" loading="lazy" alt="Image from submitted page"> Open image`;
+                source.appendChild(thumb);
+            }
+            this.resultsContainer.appendChild(source);
         }
 
         this.resultsSection.classList.remove('hidden');
@@ -702,39 +694,40 @@ class FactCheckerApp {
             mysticalEngine.triggerReveal();
         }
 
-        // Enter results-mode: centered clear button, hide attach/send
+        // Keep the report actions and New Check together below the scrollable area.
         if (this.bottomArea) this.bottomArea.classList.add('results-mode');
-        this.clearBtn.innerHTML = '<i class="fas fa-eraser"></i><span class="clear-label">New Check</span>';
+        this.clearBtn.innerHTML = '<i class="fas fa-plus" aria-hidden="true"></i><span class="clear-label">New Check</span>';
+        this.mainScrollable.scrollTo({ top: 0, behavior: 'instant' });
+    }
 
-        this.scrollResultsHeaderIntoView();
+    setExportPopoverOpen(isOpen, { focusTarget = null, restoreFocus = false } = {}) {
+        if (!this.exportPopover || !this.exportMenuBtn) return;
+        const shouldOpen = Boolean(isOpen) && !this.exportMenuBtn.disabled;
+        this.exportPopover.hidden = !shouldOpen;
+        this.exportMenuBtn.setAttribute('aria-expanded', String(shouldOpen));
+        if (shouldOpen && focusTarget) {
+            const controls = [this.downloadCardBtn, this.downloadReportBtn].filter(el => el && !el.disabled);
+            const target = focusTarget === 'last' ? controls[controls.length - 1] : controls[0];
+            if (target) target.focus({ preventScroll: true });
+        } else if (!shouldOpen && restoreFocus && !this.exportMenuBtn.disabled) {
+            this.exportMenuBtn.focus({ preventScroll: true });
+        }
     }
 
     updateResultsHeader(title = 'Analysis Complete', canExport = false) {
         if (this.resultsTitle) {
             this.resultsTitle.textContent = title;
+            this.resultsTitle.classList.toggle('sr-only', canExport);
         }
-        [this.copyReportBtn, this.downloadCardBtn, this.downloadReportBtn].forEach((button) => {
+        const reportFooter = document.querySelector('.report-footer');
+        if (reportFooter) {
+            reportFooter.hidden = !canExport;
+        }
+        this.setExportPopoverOpen(false);
+        [this.copyReportBtn, this.exportMenuBtn, this.downloadCardBtn, this.downloadReportBtn].forEach((button) => {
             if (!button) return;
             button.disabled = !canExport;
             button.setAttribute('aria-disabled', String(!canExport));
-        });
-    }
-
-    scrollResultsHeaderIntoView() {
-        if (!this.resultsSection) return;
-        window.requestAnimationFrame(() => {
-            if (this.mainScrollable) {
-                this.mainScrollable.scrollTo({
-                    top: Math.max(0, this.resultsSection.offsetTop - 12),
-                    behavior: 'smooth',
-                });
-                return;
-            }
-            this.resultsSection.scrollIntoView({
-                behavior: 'smooth',
-                block: 'start',
-                inline: 'nearest',
-            });
         });
     }
 
@@ -775,7 +768,7 @@ class FactCheckerApp {
                             result: {
                                 verdict: c.verdict || (c.result && c.result.verdict) || 'UNKNOWN',
                                 explanation: c.explanation || (c.result && c.result.explanation) || '',
-                                confidence: c.confidence || (c.result && c.result.confidence) || result.result.confidence || null,
+                                confidence: c.confidence ?? c.result?.confidence ?? result.result.confidence,
                                 sources: c.sources || (c.result && c.result.sources) || result.result.sources || []
                             }
                         };
@@ -829,49 +822,123 @@ class FactCheckerApp {
         return null;
     }
 
-    createClaimElement(result, index) {
-        const div = document.createElement('div');
+    claimTabLabel(item) {
+        const text = String(item?.claim || '').trim().replace(/^\[image\]\s*/i, '').replace(/^(the|a|an)\s+/i, '');
+        const words = text.split(/\s+/).map(word => word.replace(/[.,;:!?]+$/, ''));
+        const pairs = words.slice(1).map((word, i) => words[i] + ' ' + word);
+        // Prefer a compact name or a phrase repeated in an evidence title.
+        const evidence = item?.result?.evidence;
+        const titles = Array.isArray(evidence) ? evidence.map(s => s?.title || '').join('\n').toLowerCase() : '';
+        const topic = pairs.find(pair => pair.length <= 16 && /^\p{Lu}\S* \p{Lu}/u.test(pair))
+            || pairs.find(pair => pair.length <= 16 && titles.includes(pair.toLowerCase()));
+        const lead = words[0].replace(/[’']s$/i, '');
+        const label = topic || (pairs[0]?.length <= 18 && !/^(is|are|was|were|has|have|will|can)$/i.test(words[1]) ? pairs[0] : lead);
+        return label.charAt(0).toUpperCase() + label.slice(1);
+    }
 
-        // Safety check for result structure
-        if (!result || !result.result) {
-            div.innerHTML = `
-                <div class="claim-result partial">
-                    <div class="explanation">
-                        <i class="fas fa-exclamation-triangle"></i>
-                        <strong>Error:</strong> Invalid result structure received from API
-                    </div>
-                </div>
+    renderClaims(claims) {
+        const ring = document.getElementById('verdictRing');
+        if (!ring.childElementCount) {
+            ring.innerHTML = `
+                <defs><path id="ringLoop" d="${verdictLoop()}"/></defs>
+                ${Array.from({ length: 17 }, (_, i) => `<use href="#ringLoop" transform="rotate(${i * 1.02})" stroke-width=".67" opacity=".76"/>`).join('')}
+                <circle r="47" stroke-width=".8"/><circle r="44" stroke-width=".45"/>
             `;
+        }
+
+        // Keep all panels mounted so pending explanations can update inactive tabs.
+        const panels = claims.map(item => this.createClaimElement(item));
+        if (claims.length === 1) {
+            this.resultsContainer.appendChild(panels[0]);
+            return;
+        }
+
+        const list = document.createElement('div');
+        list.className = 'claim-tabs';
+        list.setAttribute('role', 'tablist');
+        list.setAttribute('aria-label', 'Checked claims');
+        const names = claims.map(item => this.claimTabLabel(item));
+        const tabs = panels.map((panel, i) => {
+            const tab = document.createElement('button');
+            tab.type = 'button';
+            tab.className = panel.dataset.tone || 'uncertain';
+            tab.id = `claim-tab-${i}`;
+            panel.id = `claim-panel-${i}`;
+            tab.setAttribute('role', 'tab');
+            tab.setAttribute('aria-controls', panel.id);
+            panel.setAttribute('role', 'tabpanel');
+            panel.setAttribute('aria-labelledby', tab.id);
+            panel.tabIndex = 0;
+            const status = panel.querySelector('.verdict-label')?.textContent || 'Could not verify';
+            const name = names[i];
+            const duplicate = names.some((n, j) => j !== i && n.slice(0, 15) === name.slice(0, 15));
+            const label = !name ? `Claim ${i + 1}` : duplicate ? `${i + 1}. ${name}` : name;
+            tab.title = `${status} · ${claims[i]?.claim || label}`;
+            tab.setAttribute('aria-label', `${label}, ${status}`);
+            const mark = tab.className;
+            tab.innerHTML = `
+                <svg viewBox="-36 -36 72 72" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+                    <circle r="29"/>
+                    <use href="#mark-${mark}" transform="scale(${mark === 'partly' ? 1.55 : 0.8})"/>
+                </svg>
+                <span>${this.escapeHtml(label)}</span>
+            `;
+            tab.addEventListener('click', () => select(i));
+            list.appendChild(tab);
+            return tab;
+        });
+        function select(index) {
+            tabs.forEach((tab, i) => {
+                tab.setAttribute('aria-selected', String(i === index));
+                tab.tabIndex = i === index ? 0 : -1;
+                panels[i].hidden = i !== index;
+            });
+            if (list.scrollWidth > list.clientWidth) {
+                const tab = tabs[index];
+                list.scrollLeft = tab.offsetLeft - (list.clientWidth - tab.offsetWidth) / 2;
+            }
+        }
+        list.addEventListener('keydown', event => {
+            const index = tabs.indexOf(event.target);
+            const next = {
+                ArrowLeft: (index + tabs.length - 1) % tabs.length,
+                ArrowRight: (index + 1) % tabs.length,
+                Home: 0,
+                End: tabs.length - 1,
+            }[event.key];
+            if (next === undefined) return;
+            event.preventDefault();
+            select(next);
+            tabs[next].focus();
+        });
+        select(0);
+        this.resultsContainer.append(list, ...panels);
+    }
+
+    createClaimElement(result) {
+        const div = document.createElement('article');
+        if (!result?.result) {
+            div.className = 'analysis-error-card';
+            div.textContent = 'This claim could not be checked.';
             return div;
         }
 
-        const verdict = result.result.verdict ? result.result.verdict.toLowerCase() : 'unknown';
-        const verdictClass = this.getVerdictClass(verdict);
         const statusLabel = result.result.status_label || this.getStatusLabel(result.result.verdict);
-
-        div.className = `claim-result ${verdictClass}`;
-        div.setAttribute('data-claim-key', this.normalizeClaimKey(result.claim || ''));
+        const tone = verdictTone(statusLabel);
+        div.className = 'claim-result';
+        div.dataset.tone = tone;
+        div.dataset.claimKey = this.normalizeClaimKey(result.claim || '');
 
         // Format the explanation nicely instead of showing raw JSON
         let explanation = result.result.explanation || 'No explanation provided';
         let extractedSources = result.result.sources || [];
         const isPendingExplanation = Boolean(result.result.explanation_pending);
 
-        const metaChips = [];
-        if (result.result.sensitivity === 'high') {
-            metaChips.push('<span class="context-chip sensitivity-high"><i class="fas fa-shield-halved"></i> High sensitivity</span>');
-        }
-        if (result.result.is_time_sensitive) {
-            metaChips.push('<span class="context-chip time-sensitive"><i class="fas fa-bolt"></i> Time-sensitive</span>');
-        }
-        if (result.result.is_local) {
-            metaChips.push('<span class="context-chip local-context"><i class="fas fa-location-dot"></i> Local / regional</span>');
-        }
-        const metaChipsHtml = metaChips.length ? `<div class="context-chips">${metaChips.join('')}</div>` : '';
-
-        const evidenceProfileHtml = this.renderEvidenceProfile(result.result.evidence_profile);
-        const evidenceHtml = this.renderEvidence(result.result.evidence || []);
-        const sourcesHtml = evidenceHtml || this.renderSources(extractedSources);
+        const context = [
+            result.result.sensitivity === 'high' && 'High sensitivity',
+            result.result.is_time_sensitive && 'Time-sensitive',
+            result.result.is_local && 'Local / regional',
+        ].filter(Boolean).join(' · ');
 
         if (typeof explanation === 'string') {
             let trimmedExp = explanation.trim();
@@ -925,80 +992,56 @@ class FactCheckerApp {
             }
         }
 
+        const claim = String(result.claim || 'Unknown claim');
+        const imageClaim = /^\[image\]\s*/i;
+        const { confidence, evidence, evidence_profile: profile } = result.result;
+        const rating = evidenceRating(profile?.quality);
+        const score = confidence != null && String(confidence).trim() !== '' && Number.isFinite(Number(confidence))
+            ? `<p class="confidence">${Number(confidence)}% confidence</p>` : '';
         div.innerHTML = `
-            <div class="claim-text">
-                <strong>Claim ${index}:</strong> ${this.escapeHtml(result.claim || 'Unknown claim')}
-            </div>
-
-
-
-            <div class="verdict ${verdictClass}">
-                ${this.escapeHtml(result.result.verdict || 'UNKNOWN')}
-            </div>
-
-            <div class="status-pill ${verdictClass}">
-                <i class="fas fa-circle-check"></i>
-                ${this.escapeHtml(statusLabel)}
-            </div>
-
-            <div class="confidence">
-                <i class="fas fa-chart-bar"></i>
-                <strong>Confidence:</strong> ${this.escapeHtml(String(result.result.confidence || 'N/A'))}%
-            </div>
-
-            ${metaChipsHtml}
-
-            <div class="explanation">
-                <i class="fas fa-info-circle"></i>
-                <strong>Analysis:</strong> <span class="explanation-text${isPendingExplanation ? ' explanation-pending' : ''}">${this.escapeHtml(explanation)}</span>
-            </div>
-            ${evidenceProfileHtml}
-            ${sourcesHtml}
+            <section class="claim-statement">
+                <span>${imageClaim.test(claim) ? 'Image claim' : 'The claim'}</span>
+                <h3>${this.escapeHtml(claim.replace(imageClaim, ''))}</h3>
+            </section>
+            <section class="claim-finding ${tone}" aria-label="Verdict">
+                <svg viewBox="-104 -104 208 208" class="verdict-seal" fill="none" stroke="currentColor" aria-hidden="true">
+                    <use href="#verdictRing"/>
+                    <use href="#mark-${tone}" stroke-linecap="round" stroke-linejoin="round" stroke-width="6"/>
+                </svg>
+                <h3 class="verdict-label">${this.escapeHtml(statusLabel)}</h3>
+                ${score}
+            </section>
+            <section class="claim-report">
+                <div>
+                    <h3>What we found</h3>
+                    <p aria-live="polite" class="explanation-text${isPendingExplanation ? ' explanation-pending' : ''}">${this.escapeHtml(explanation)}</p>
+                    ${context ? `<p class="claim-context">${context}</p>` : ''}
+                </div>
+                <div class="claim-sources">
+                    <div class="source-heading"><h3>Sources</h3><span>${rating}</span></div>
+                    <div class="source-list">${this.renderEvidence(evidence, extractedSources)}</div>
+                </div>
+            </section>
         `;
 
-        return div;
-    }
-
-    createClaimBreakdownElement(breakdown) {
-        if (!breakdown || !Array.isArray(breakdown.checked_claims)) return null;
-        const wrapper = document.createElement('section');
-        wrapper.className = 'claim-breakdown';
-        const checked = breakdown.checked_claims;
-        const ignored = Array.isArray(breakdown.ignored_claims) ? breakdown.ignored_claims : [];
-        const checkedItems = checked.length
-            ? checked.map((item, index) => `
-                <li>
-                    <span class="breakdown-index">${index + 1}</span>
-                    <span>${this.escapeHtml(item.claim || 'Claim')}</span>
-                    <strong>${this.escapeHtml(item.status_label || item.verdict || 'Checked')}</strong>
-                </li>
-            `).join('')
-            : '<li><span>No concrete factual claims were checked.</span></li>';
-        const ignoredItems = ignored.length
-            ? `<div class="ignored-note"><i class="fas fa-circle-info"></i> ${ignored.map(item => this.escapeHtml(item.reason || '')).filter(Boolean).join(' ')}</div>`
-            : '';
-
-        wrapper.innerHTML = `
-            <div class="section-title">
-                <i class="fas fa-list-check"></i>
-                <span>Claim breakdown</span>
-            </div>
-            <ul>${checkedItems}</ul>
-            ${ignoredItems}
-        `;
-        return wrapper;
-    }
-
-    getVerdictClass(verdict) {
-        verdict = verdict.toLowerCase();
-        if (verdict.includes('partial') || verdict.includes('insufficient') || verdict.includes('unverifiable') || verdict.includes('unknown')) {
-            return 'partial';
-        } else if (verdict.includes('true') && !verdict.includes('false')) {
-            return 'true';
-        } else if (verdict.includes('false')) {
-            return 'false';
+        const list = div.querySelector('.source-list');
+        const count = list.querySelectorAll('details').length;
+        if (count) {
+            const toggle = document.createElement('button');
+            toggle.className = 'source-toggle';
+            toggle.type = 'button';
+            toggle.setAttribute('aria-expanded', 'false');
+            toggle.innerHTML = `
+                ${count} ${count === 1 ? 'source' : 'sources'}
+                <span>${rating}</span>
+                <i class="fas fa-chevron-down" aria-hidden="true"></i>
+            `;
+            toggle.addEventListener('click', () => {
+                toggle.setAttribute('aria-expanded', String(toggle.getAttribute('aria-expanded') !== 'true'));
+            });
+            list.before(toggle);
         }
-        return 'partial';
+        return div;
     }
 
     getStatusLabel(verdict) {
@@ -1021,84 +1064,26 @@ class FactCheckerApp {
             .replaceAll("'", '&#039;');
     }
 
-    renderSources(sources) {
-        if (!Array.isArray(sources) || sources.length === 0) return '';
-        const items = sources
-            .map(s => typeof s === 'string' ? s.trim() : '')
-            .filter(url => url && this.isSafeHttpUrl(url))
-            .map((url, i) => {
-                const safeUrl = this.escapeAttribute(url);
-                const label = this.escapeHtml(this.humanizeSource(url, i + 1));
-                return `<a href="${safeUrl}" target="_blank" rel="noopener" class="source-link">${label}</a>`;
-            })
-            .join(', ');
-        if (!items) return '';
-        return `
-            <div class="sources">
-                <i class="fas fa-link"></i>
-                <strong>Sources:</strong> ${items}
-            </div>
-        `;
-    }
+    renderEvidence(evidence, sources) {
+        let items = Array.isArray(evidence) ? evidence.filter(item => this.isSafeHttpUrl(item?.url)) : [];
+        if (!items.length && Array.isArray(sources)) {
+            items = sources.filter(url => this.isSafeHttpUrl(url)).map(url => ({ url }));
+        }
+        if (!items.length) return '<p class="empty-result">No matching sources found.</p>';
 
-    renderEvidence(evidence) {
-        if (!Array.isArray(evidence) || evidence.length === 0) return '';
-        const cards = evidence
-            .filter(item => item && item.url && this.isSafeHttpUrl(item.url))
-            .slice(0, 6)
-            .map((item, index) => {
-                const safeUrl = this.escapeAttribute(item.url);
-                const host = this.escapeHtml(item.host || this.humanizeSource(item.url, index + 1));
-                const title = this.escapeHtml(item.title || host);
-                const tier = this.escapeHtml(item.tier || 'source');
-                const notes = this.escapeHtml(item.notes || 'Evidence source considered for this claim.');
-                const snippet = item.snippet ? `<p>${this.escapeHtml(item.snippet)}</p>` : '';
-                const freshness = item.published_at ? `<div class="evidence-date">Published ${this.escapeHtml(item.published_at)}</div>` : '';
-                return `
-                    <article class="evidence-card">
-                        <div class="evidence-topline">
-                            <a href="${safeUrl}" target="_blank" rel="noopener">${title}</a>
-                            <span>${tier}</span>
-                        </div>
-                        <div class="evidence-host">${host}</div>
-                        ${freshness}
-                        ${snippet}
-                        <div class="evidence-note">${notes}</div>
-                    </article>
-                `;
-            })
-            .join('');
-        if (!cards) return '';
-        return `
-            <div class="evidence-panel">
-                <div class="section-title">
-                    <i class="fas fa-scale-balanced"></i>
-                    <span>Evidence used</span>
-                </div>
-                ${cards}
-            </div>
-        `;
-    }
-
-    renderEvidenceProfile(profile) {
-        if (!profile || typeof profile !== 'object') return '';
-        const allowedQualities = ['missing', 'limited', 'moderate', 'strong'];
-        const rawQuality = String(profile.quality || 'limited').toLowerCase();
-        const safeQuality = allowedQualities.includes(rawQuality) ? rawQuality : 'limited';
-        const quality = this.escapeHtml(safeQuality);
-        const count = Number(profile.source_count || 0);
-        const strong = Number(profile.strong_source_count || 0);
-        const hosts = Number(profile.distinct_hosts || 0);
-        const latest = profile.latest_published_at ? `<span><i class="fas fa-clock"></i> Latest ${this.escapeHtml(profile.latest_published_at)}</span>` : '';
-        return `
-            <div class="evidence-profile ${safeQuality}">
-                <span><i class="fas fa-shield-halved"></i> ${quality} evidence</span>
-                <span>${count} sources</span>
-                <span>${strong} strong</span>
-                <span>${hosts} hosts</span>
-                ${latest}
-            </div>
-        `;
+        return items.slice(0, 6).map(item => {
+            const host = item.host || new URL(item.url).hostname.replace(/^www\./, '');
+            const meta = [item.tier, item.published_at].filter(Boolean).join(' · ');
+            return `
+                <details>
+                    <summary>${this.escapeHtml(host)}<i class="fas fa-chevron-down" aria-hidden="true"></i></summary>
+                    ${meta ? `<small>${this.escapeHtml(meta)}</small>` : ''}
+                    <a href="${this.escapeAttribute(item.url)}" target="_blank" rel="noopener">${this.escapeHtml(item.title || item.url)} ↗</a>
+                    ${item.snippet ? `<p>${this.escapeHtml(item.snippet)}</p>` : ''}
+                    ${item.notes ? `<p>${this.escapeHtml(item.notes)}</p>` : ''}
+                </details>
+            `;
+        }).join('');
     }
 
     buildReportText() {
@@ -1120,7 +1105,7 @@ class FactCheckerApp {
         results.forEach((item, index) => {
             const result = item.result || {};
             lines.push(`Claim ${index + 1}: ${item.claim || 'Unknown claim'}`);
-            lines.push(`Status: ${result.status_label || this.getStatusLabel(result.verdict)} (${result.verdict || 'UNKNOWN'}, ${result.confidence || 'N/A'}%)`);
+            lines.push(`Status: ${result.status_label || this.getStatusLabel(result.verdict)} (${result.verdict || 'UNKNOWN'}, ${result.confidence ?? 'N/A'}%)`);
             lines.push(`Analysis: ${result.explanation || 'No explanation provided.'}`);
             const evidence = Array.isArray(result.evidence) ? result.evidence : [];
             const sources = evidence.length ? evidence.map(item => item.url) : (Array.isArray(result.sources) ? result.sources : []);
@@ -1156,9 +1141,8 @@ class FactCheckerApp {
         if (!results.length) return;
 
         try {
-            const style = this.getSelectedPosterStyle();
-            const blob = await this.createShareCardBlob(data, style);
-            const filename = `verity-${style}-card-${Date.now()}.png`;
+            const blob = await this.createShareCardBlob(data);
+            const filename = `verity-card-${Date.now()}.png`;
             const file = new File([blob], filename, { type: 'image/png' });
 
             if (navigator.canShare && navigator.canShare({ files: [file] }) && navigator.share) {
@@ -1185,9 +1169,8 @@ class FactCheckerApp {
         if (!results.length) return;
 
         try {
-            const style = this.getSelectedPosterStyle();
-            const blob = await this.createShareCardBlob(data, style);
-            this.downloadBlob(blob, `verity-${style}-card-${Date.now()}.png`);
+            const blob = await this.createShareCardBlob(data);
+            this.downloadBlob(blob, `verity-card-${Date.now()}.png`);
             this.flashReportButton(this.downloadCardBtn, 'Saved');
         } catch (error) {
             console.error('Share card download failed:', error);
@@ -1195,300 +1178,52 @@ class FactCheckerApp {
         }
     }
 
-    async createShareCardBlob(data, style = 'grid') {
-        const canvas = this.createShareCardCanvas(data, style);
+    async createShareCardBlob(data) {
+        // Canvas paints immediately, so load the brand faces before measuring.
+        await Promise.allSettled([
+            document.fonts.load('500 72px ' + cardSerif),
+            document.fonts.load('600 72px ' + cardSerif),
+            document.fonts.load('600 72px ' + cardSans),
+            document.fonts.load('500 36px ' + cardSans),
+            document.fonts.load('400 36px ' + cardBody),
+            document.fonts.load('500 36px ' + cardBody),
+        ]);
+        const canvas = this.createShareCardCanvas(data);
         const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png', 0.95));
         if (!blob) throw new Error('Unable to render share card.');
         return blob;
     }
 
-    getSelectedPosterStyle() {
-        return this.posterStyleSelect ? this.posterStyleSelect.value : 'grid';
-    }
-
-    createShareCardCanvas(data, style = 'grid') {
-        if (style === 'clean') return this.createCleanShareCardCanvas(data);
-        if (style === 'spotlight') return this.createSpotlightShareCardCanvas(data);
-        const allResults = Array.isArray(data.fact_check_results) ? data.fact_check_results : [];
-        const maxPosterClaims = allResults.length <= 8 ? allResults.length : 8;
-        const results = allResults.slice(0, maxPosterClaims);
-        const extraCount = Math.max(0, allResults.length - results.length);
-        const statusCounts = this.buildShareCardStatusCounts(allResults);
-        const width = 1200;
-        const height = 1600;
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-
-        const firstResult = results[0] && results[0].result ? results[0].result : {};
-        const statusLabel = firstResult.status_label || this.getStatusLabel(firstResult.verdict);
-        const verdictClass = this.getVerdictClass(firstResult.verdict || '');
-        const accent = verdictClass === 'true' ? '#34b887' : verdictClass === 'false' ? '#e56b63' : '#e39d42';
-        const generated = new Date((data.timestamp || Date.now() / 1000) * 1000).toLocaleString();
-
-        const bg = ctx.createLinearGradient(0, 0, width, height);
-        bg.addColorStop(0, '#080807');
-        bg.addColorStop(0.55, '#15120d');
-        bg.addColorStop(1, '#261d11');
-        ctx.fillStyle = bg;
-        ctx.fillRect(0, 0, width, height);
-
-        ctx.fillStyle = 'rgba(212, 178, 111, 0.16)';
-        ctx.beginPath();
-        ctx.arc(width * 0.18, height * 0.78, 360, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = 'rgba(52, 184, 135, 0.08)';
-        ctx.beginPath();
-        ctx.arc(width * 0.88, height * 0.2, 280, 0, Math.PI * 2);
-        ctx.fill();
-
-        this.drawRoundedRect(ctx, 64, 64, width - 128, height - 128, 34, 'rgba(244, 240, 231, 0.055)', 'rgba(244, 240, 231, 0.14)');
-
-        ctx.fillStyle = '#f6f1e6';
-        ctx.font = '700 58px Outfit, Inter, sans-serif';
-        ctx.fillText('Verity', 112, 150);
-        ctx.font = '500 25px Inter, sans-serif';
-        ctx.fillStyle = '#c4b89f';
-        ctx.fillText('Fact check', 112, 194);
-
-        this.drawPill(ctx, statusLabel, 112, 245, accent);
-        ctx.font = '700 30px Outfit, Inter, sans-serif';
-        ctx.fillStyle = '#f6f1e6';
-        ctx.fillText(`${firstResult.confidence || 'N/A'}% confidence`, 112, 350);
-
-        let y = 410;
-        if (allResults.length > 1) {
-            ctx.font = '700 25px Inter, sans-serif';
-            ctx.fillStyle = '#e8e2d5';
-            const visibleCopy = extraCount ? `${results.length} of ${allResults.length} claims summarized` : `${allResults.length} claims summarized`;
-            ctx.fillText(visibleCopy, 112, y);
-            y += 44;
-
-            let chipX = 112;
-            Object.entries(statusCounts).forEach(([label, count]) => {
-                const chipAccent = this.getShareCardStatusAccent(label);
-                const chipText = `${count} ${label}`;
-                const chipWidth = this.measureShareCardStatChip(ctx, chipText);
-                if (chipX > 112 && chipX + chipWidth > width - 112) {
-                    y += 44;
-                    chipX = 112;
-                }
-                chipX = this.drawShareCardStatChip(ctx, chipText, chipX, y, chipAccent);
+    createShareCardCanvas(data) {
+        const results = data.fact_check_results.flatMap(item => this.extractSubClaims(item) || [item]);
+        const theme = getComputedStyle(document.documentElement);
+        const claims = results.slice(0, 8).map(item => {
+            const result = item.result || {};
+            const status = result.status_label || this.getStatusLabel(result.verdict);
+            const tone = verdictTone(status);
+            const evidence = Array.isArray(result.evidence) ? result.evidence : [];
+            const sources = Array.isArray(result.sources) ? result.sources : [];
+            const hosts = (evidence.length ? evidence : sources).map(source => {
+                if (source?.host) return String(source.host).trim().toLowerCase().replace(/^www\./, '');
+                try { return new URL(source?.url || source).hostname.replace(/^www\./, ''); }
+                catch { return ''; }
             });
-            y += 78;
-        } else {
-            y = 430;
-        }
-
-        const gridTop = y;
-        const footerY = height - 150;
-        const gridBottom = footerY - (extraCount ? 110 : 72);
-        const columnCount = results.length > 3 ? 2 : 1;
-        const columnGap = 22;
-        const rowGap = 22;
-        const gridWidth = width - 224;
-        const tileWidth = columnCount === 2 ? (gridWidth - columnGap) / 2 : gridWidth;
-        const rowCount = Math.max(1, Math.ceil(results.length / columnCount));
-        const tileHeight = Math.max(150, (gridBottom - gridTop - rowGap * (rowCount - 1)) / rowCount);
-
-        results.forEach((item, index) => {
-            const column = index % columnCount;
-            const row = Math.floor(index / columnCount);
-            const tileX = 112 + column * (tileWidth + columnGap);
-            const tileY = gridTop + row * (tileHeight + rowGap);
-            this.drawShareCardClaimTile(ctx, item, index, tileX, tileY, tileWidth, tileHeight);
+            const score = result.confidence;
+            return {
+                claim: String(item.claim || '').trim().replace(/^\[image\]\s*/i, '') || 'Unknown claim',
+                status, tone,
+                paper: theme.getPropertyValue('--' + tone + '-paper').trim(),
+                ink: theme.getPropertyValue('--' + tone + '-ink').trim(),
+                image: /^\[image\]/i.test(item.claim),
+                rating: evidenceRating(result.evidence_profile?.quality),
+                confidence: score != null && String(score).trim() && Number.isFinite(Number(score))
+                    ? Number(score) + '% confidence' : '',
+                explanation: result.explanation_pending || !result.explanation
+                    ? result.policy_note || 'No detailed explanation available.' : result.explanation,
+                sources: hosts.filter(Boolean),
+            };
         });
-
-        if (extraCount > 0) {
-            const calloutY = gridBottom + 28;
-            this.drawRoundedRect(ctx, 112, calloutY, width - 224, 62, 18, 'rgba(244, 240, 231, 0.06)', 'rgba(244, 240, 231, 0.14)');
-            ctx.font = '700 23px Inter, sans-serif';
-            ctx.fillStyle = '#f6f1e6';
-            ctx.fillText(`+${extraCount} more claims checked in Verity`, 140, calloutY + 39);
-            ctx.font = '500 18px Inter, sans-serif';
-            ctx.fillStyle = '#d4b26f';
-            ctx.textAlign = 'right';
-            ctx.fillText('Open the full result for every source', width - 140, calloutY + 39);
-            ctx.textAlign = 'left';
-        }
-
-        ctx.strokeStyle = 'rgba(244, 240, 231, 0.14)';
-        ctx.beginPath();
-        ctx.moveTo(112, footerY - 46);
-        ctx.lineTo(width - 112, footerY - 46);
-        ctx.stroke();
-
-        ctx.font = '500 23px Inter, sans-serif';
-        ctx.fillStyle = '#9e978b';
-        ctx.fillText(`Generated ${generated}`, 112, footerY);
-        ctx.textAlign = 'right';
-        ctx.fillStyle = '#f6f1e6';
-        ctx.fillText('veritycheck.app', width - 112, footerY);
-        ctx.textAlign = 'left';
-
-        return canvas;
-    }
-
-    createCleanShareCardCanvas(data) {
-        const allResults = Array.isArray(data.fact_check_results) ? data.fact_check_results : [];
-        const results = allResults.slice(0, 8);
-        const extraCount = Math.max(0, allResults.length - results.length);
-        const statusCounts = this.buildShareCardStatusCounts(allResults);
-        const width = 1200;
-        const height = 1600;
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        const firstResult = results[0] && results[0].result ? results[0].result : {};
-        const statusLabel = firstResult.status_label || this.getStatusLabel(firstResult.verdict);
-        const accent = this.getShareCardStatusAccent(statusLabel);
-        const generated = new Date((data.timestamp || Date.now() / 1000) * 1000).toLocaleString();
-
-        const bg = ctx.createLinearGradient(0, 0, width, height);
-        bg.addColorStop(0, '#0f0e0c');
-        bg.addColorStop(0.58, '#171511');
-        bg.addColorStop(1, '#211c14');
-        ctx.fillStyle = bg;
-        ctx.fillRect(0, 0, width, height);
-
-        this.drawRoundedRect(ctx, 64, 64, width - 128, height - 128, 32, 'rgba(244, 240, 231, 0.045)', 'rgba(244, 240, 231, 0.13)');
-
-        ctx.fillStyle = '#f6f1e6';
-        ctx.font = '800 64px Outfit, Inter, sans-serif';
-        ctx.fillText('Verity', 112, 150);
-        ctx.font = '600 25px Inter, sans-serif';
-        ctx.fillStyle = '#9e978b';
-        ctx.fillText('Fact check', 112, 194);
-
-        this.drawCompactCanvasPill(ctx, statusLabel, width - 112, 122, accent, 'right');
-        ctx.font = '800 42px Outfit, Inter, sans-serif';
-        ctx.fillStyle = '#f6f1e6';
-        ctx.fillText(`${firstResult.confidence || 'N/A'}% confidence`, 112, 280);
-        ctx.font = '700 24px Inter, sans-serif';
-        ctx.fillStyle = '#9e978b';
-        ctx.fillText(`${extraCount ? `${results.length} of ` : ''}${allResults.length} claims summarized`, 112, 322);
-
-        let chipX = 112;
-        let chipY = 386;
-        Object.entries(statusCounts).forEach(([label, count]) => {
-            const chipAccent = this.getShareCardStatusAccent(label);
-            const chipText = `${count} ${label}`;
-            const chipWidth = this.measureShareCardStatChip(ctx, chipText);
-            if (chipX > 112 && chipX + chipWidth > width - 112) {
-                chipY += 44;
-                chipX = 112;
-            }
-            chipX = this.drawShareCardStatChip(ctx, chipText, chipX, chipY, chipAccent);
-        });
-
-        const footerY = height - 132;
-        const startY = chipY + 70;
-        const available = footerY - startY - (extraCount ? 70 : 24);
-        const rowGap = 16;
-        const rowHeight = Math.max(104, Math.min(138, (available - rowGap * Math.max(0, results.length - 1)) / Math.max(1, results.length)));
-
-        results.forEach((item, index) => {
-            const rowY = startY + index * (rowHeight + rowGap);
-            this.drawCleanClaimRow(ctx, item, index, 112, rowY, width - 224, rowHeight);
-        });
-
-        if (extraCount > 0) {
-            ctx.font = '700 22px Inter, sans-serif';
-            ctx.fillStyle = '#d4b26f';
-            ctx.fillText(`+${extraCount} more claims checked in Verity`, 112, footerY - 44);
-        }
-
-        ctx.strokeStyle = 'rgba(244, 240, 231, 0.14)';
-        ctx.beginPath();
-        ctx.moveTo(112, footerY - 18);
-        ctx.lineTo(width - 112, footerY - 18);
-        ctx.stroke();
-        ctx.font = '500 22px Inter, sans-serif';
-        ctx.fillStyle = '#9e978b';
-        ctx.fillText(`Generated ${generated}`, 112, footerY + 24);
-        ctx.textAlign = 'right';
-        ctx.fillStyle = '#f6f1e6';
-        ctx.fillText('veritycheck.app', width - 112, footerY + 24);
-        ctx.textAlign = 'left';
-        return canvas;
-    }
-
-    createSpotlightShareCardCanvas(data) {
-        const allResults = Array.isArray(data.fact_check_results) ? data.fact_check_results : [];
-        const results = allResults.slice(0, 7);
-        const extraCount = Math.max(0, allResults.length - results.length);
-        const width = 1200;
-        const height = 1600;
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        const firstResult = results[0] && results[0].result ? results[0].result : {};
-        const statusLabel = firstResult.status_label || this.getStatusLabel(firstResult.verdict);
-        const accent = this.getShareCardStatusAccent(statusLabel);
-        const generated = new Date((data.timestamp || Date.now() / 1000) * 1000).toLocaleString();
-
-        ctx.fillStyle = '#080807';
-        ctx.fillRect(0, 0, width, height);
-        const halo = ctx.createRadialGradient(width * 0.7, 270, 0, width * 0.7, 270, 760);
-        halo.addColorStop(0, `${accent}3d`);
-        halo.addColorStop(0.45, 'rgba(212, 178, 111, 0.16)');
-        halo.addColorStop(1, 'rgba(8, 8, 7, 0)');
-        ctx.fillStyle = halo;
-        ctx.fillRect(0, 0, width, height);
-
-        ctx.fillStyle = '#f6f1e6';
-        ctx.font = '800 62px Outfit, Inter, sans-serif';
-        ctx.fillText('Verity', 96, 132);
-        ctx.font = '500 25px Inter, sans-serif';
-        ctx.fillStyle = '#c4b89f';
-        ctx.fillText('Fact check', 96, 174);
-
-        this.drawRoundedRect(ctx, 96, 230, width - 192, 420, 34, 'rgba(244, 240, 231, 0.065)', 'rgba(244, 240, 231, 0.16)');
-        this.drawPill(ctx, statusLabel, 132, 272, accent);
-        ctx.font = '800 42px Outfit, Inter, sans-serif';
-        ctx.fillStyle = '#f6f1e6';
-        this.wrapCanvasText(ctx, results[0] ? results[0].claim : 'No claim available', 132, 380, width - 264, 52, 3);
-        ctx.font = '400 25px Inter, sans-serif';
-        ctx.fillStyle = '#d6cfc2';
-        this.wrapCanvasText(ctx, firstResult.explanation || 'No explanation provided.', 132, 526, width - 264, 34, 3);
-
-        ctx.font = '800 30px Outfit, Inter, sans-serif';
-        ctx.fillStyle = '#f6f1e6';
-        ctx.fillText(`${allResults.length} claims checked`, 96, 730);
-
-        const list = results.slice(1);
-        const startY = 782;
-        const rowGap = 16;
-        const rowHeight = 104;
-        list.forEach((item, index) => {
-            this.drawSpotlightClaimRow(ctx, item, index + 1, 96, startY + index * (rowHeight + rowGap), width - 192, rowHeight);
-        });
-
-        if (extraCount > 0) {
-            const calloutY = startY + list.length * (rowHeight + rowGap) + 12;
-            this.drawRoundedRect(ctx, 96, calloutY, width - 192, 58, 18, 'rgba(244, 240, 231, 0.06)', 'rgba(244, 240, 231, 0.14)');
-            ctx.font = '700 22px Inter, sans-serif';
-            ctx.fillStyle = '#f6f1e6';
-            ctx.fillText(`+${extraCount} more claims in the full result`, 124, calloutY + 37);
-        }
-
-        const footerY = height - 118;
-        ctx.strokeStyle = 'rgba(244, 240, 231, 0.14)';
-        ctx.beginPath();
-        ctx.moveTo(96, footerY - 18);
-        ctx.lineTo(width - 96, footerY - 18);
-        ctx.stroke();
-        ctx.font = '500 22px Inter, sans-serif';
-        ctx.fillStyle = '#9e978b';
-        ctx.fillText(`Generated ${generated}`, 96, footerY + 24);
-        ctx.textAlign = 'right';
-        ctx.fillStyle = '#f6f1e6';
-        ctx.fillText('veritycheck.app', width - 96, footerY + 24);
-        ctx.textAlign = 'left';
-        return canvas;
+        return new ShareCard(claims).render(data.timestamp, results.length);
     }
 
     downloadBlob(blob, filename) {
@@ -1500,223 +1235,6 @@ class FactCheckerApp {
         link.click();
         link.remove();
         URL.revokeObjectURL(url);
-    }
-
-    drawRoundedRect(ctx, x, y, width, height, radius, fill, stroke) {
-        ctx.beginPath();
-        ctx.moveTo(x + radius, y);
-        ctx.arcTo(x + width, y, x + width, y + height, radius);
-        ctx.arcTo(x + width, y + height, x, y + height, radius);
-        ctx.arcTo(x, y + height, x, y, radius);
-        ctx.arcTo(x, y, x + width, y, radius);
-        ctx.closePath();
-        if (fill) {
-            ctx.fillStyle = fill;
-            ctx.fill();
-        }
-        if (stroke) {
-            ctx.strokeStyle = stroke;
-            ctx.lineWidth = 2;
-            ctx.stroke();
-        }
-    }
-
-    drawPill(ctx, text, x, y, accent) {
-        ctx.font = '700 30px Inter, sans-serif';
-        const paddingX = 28;
-        const pillWidth = ctx.measureText(text).width + paddingX * 2;
-        this.drawRoundedRect(ctx, x, y, pillWidth, 58, 29, `${accent}22`, accent);
-        ctx.fillStyle = accent;
-        ctx.fillText(text, x + paddingX, y + 39);
-    }
-
-    drawCompactCanvasPill(ctx, text, x, y, accent, align = 'left') {
-        ctx.font = '800 24px Inter, sans-serif';
-        const paddingX = 22;
-        const pillWidth = ctx.measureText(text).width + paddingX * 2;
-        const pillX = align === 'right' ? x - pillWidth : x;
-        this.drawRoundedRect(ctx, pillX, y, pillWidth, 48, 24, `${accent}20`, `${accent}90`);
-        ctx.fillStyle = accent;
-        ctx.fillText(text, pillX + paddingX, y + 32);
-        return pillX + pillWidth;
-    }
-
-    drawShareCardClaimTile(ctx, item, index, x, y, width, height) {
-        const result = item && item.result ? item.result : {};
-        const claimStatus = result.status_label || this.getStatusLabel(result.verdict);
-        const claimAccent = this.getShareCardStatusAccent(claimStatus || result.verdict);
-        const compact = height < 220;
-        const claimLines = compact ? 2 : 3;
-        const explanationLines = compact ? 2 : 3;
-
-        this.drawRoundedRect(ctx, x, y, width, height, 22, 'rgba(14, 12, 10, 0.72)', 'rgba(244, 240, 231, 0.12)');
-
-        ctx.fillStyle = `${claimAccent}22`;
-        ctx.beginPath();
-        ctx.arc(x + 34, y + 36, 19, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.font = '700 18px Inter, sans-serif';
-        ctx.fillStyle = claimAccent;
-        ctx.textAlign = 'center';
-        ctx.fillText(String(index + 1), x + 34, y + 43);
-        ctx.textAlign = 'left';
-
-        ctx.font = '700 17px Inter, sans-serif';
-        const statusWidth = Math.min(width - 96, ctx.measureText(claimStatus).width + 28);
-        this.drawRoundedRect(ctx, x + width - statusWidth - 22, y + 18, statusWidth, 34, 17, `${claimAccent}18`, `${claimAccent}80`);
-        ctx.fillStyle = claimAccent;
-        ctx.fillText(claimStatus, x + width - statusWidth - 8, y + 41);
-
-        let textY = y + 84;
-        ctx.font = compact ? '700 23px Outfit, Inter, sans-serif' : '700 25px Outfit, Inter, sans-serif';
-        ctx.fillStyle = '#f6f1e6';
-        textY = this.wrapCanvasText(ctx, item.claim || 'Unknown claim', x + 24, textY, width - 48, compact ? 29 : 32, claimLines);
-        textY += compact ? 10 : 14;
-
-        ctx.font = compact ? '400 18px Inter, sans-serif' : '400 20px Inter, sans-serif';
-        ctx.fillStyle = '#d6cfc2';
-        textY = this.wrapCanvasText(ctx, result.explanation || 'No explanation provided.', x + 24, textY, width - 48, compact ? 24 : 27, explanationLines);
-
-        const sources = this.getShareCardClaimSources(result);
-        if (sources.length && textY < y + height - 28) {
-            ctx.font = '700 16px Inter, sans-serif';
-            ctx.fillStyle = '#d4b26f';
-            this.wrapCanvasText(ctx, `Sources: ${sources.slice(0, 2).join(' | ')}`, x + 24, y + height - 28, width - 48, 20, 1);
-        }
-    }
-
-    drawCleanClaimRow(ctx, item, index, x, y, width, height) {
-        const result = item && item.result ? item.result : {};
-        const claimStatus = result.status_label || this.getStatusLabel(result.verdict);
-        const accent = this.getShareCardStatusAccent(claimStatus || result.verdict);
-        this.drawRoundedRect(ctx, x, y, width, height, 18, 'rgba(244, 240, 231, 0.055)', 'rgba(244, 240, 231, 0.11)');
-
-        ctx.fillStyle = `${accent}22`;
-        ctx.beginPath();
-        ctx.arc(x + 34, y + height / 2, 18, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.font = '800 17px Inter, sans-serif';
-        ctx.fillStyle = accent;
-        ctx.textAlign = 'center';
-        ctx.fillText(String(index + 1), x + 34, y + height / 2 + 6);
-        ctx.textAlign = 'left';
-
-        ctx.font = '700 24px Outfit, Inter, sans-serif';
-        ctx.fillStyle = '#f6f1e6';
-        this.wrapCanvasText(ctx, item.claim || 'Unknown claim', x + 72, y + 40, width - 330, 30, 2);
-
-        ctx.font = '500 18px Inter, sans-serif';
-        ctx.fillStyle = '#c4b89f';
-        this.wrapCanvasText(ctx, result.explanation || 'No explanation provided.', x + 72, y + height - 26, width - 330, 22, 1);
-
-        ctx.font = '800 17px Inter, sans-serif';
-        const statusWidth = Math.min(240, ctx.measureText(claimStatus).width + 30);
-        this.drawRoundedRect(ctx, x + width - statusWidth - 24, y + 24, statusWidth, 38, 19, `${accent}20`, `${accent}90`);
-        ctx.fillStyle = accent;
-        ctx.textAlign = 'center';
-        ctx.fillText(claimStatus, x + width - statusWidth / 2 - 24, y + 49);
-        ctx.textAlign = 'left';
-    }
-
-    drawSpotlightClaimRow(ctx, item, index, x, y, width, height) {
-        const result = item && item.result ? item.result : {};
-        const claimStatus = result.status_label || this.getStatusLabel(result.verdict);
-        const accent = this.getShareCardStatusAccent(claimStatus || result.verdict);
-        this.drawRoundedRect(ctx, x, y, width, height, 18, 'rgba(244, 240, 231, 0.055)', 'rgba(244, 240, 231, 0.11)');
-
-        ctx.fillStyle = `${accent}22`;
-        ctx.beginPath();
-        ctx.arc(x + 34, y + 34, 18, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.font = '800 17px Inter, sans-serif';
-        ctx.fillStyle = accent;
-        ctx.textAlign = 'center';
-        ctx.fillText(String(index + 1), x + 34, y + 40);
-        ctx.textAlign = 'left';
-
-        ctx.font = '800 22px Outfit, Inter, sans-serif';
-        ctx.fillStyle = '#f6f1e6';
-        this.wrapCanvasText(ctx, item.claim || 'Unknown claim', x + 72, y + 34, width - 330, 27, 2);
-
-        ctx.font = '700 18px Inter, sans-serif';
-        const statusWidth = Math.min(230, ctx.measureText(claimStatus).width + 30);
-        this.drawRoundedRect(ctx, x + width - statusWidth - 24, y + 32, statusWidth, 40, 20, `${accent}20`, `${accent}90`);
-        ctx.fillStyle = accent;
-        ctx.textAlign = 'center';
-        ctx.fillText(claimStatus, x + width - statusWidth / 2 - 24, y + 59);
-        ctx.textAlign = 'left';
-    }
-
-    getShareCardClaimSources(result) {
-        const evidence = Array.isArray(result.evidence) ? result.evidence : [];
-        if (evidence.length) {
-            return evidence.map((entry, index) => entry.host || this.humanizeSource(entry.url, index + 1)).filter(Boolean);
-        }
-        if (Array.isArray(result.sources)) {
-            return result.sources.map((url, index) => this.humanizeSource(url, index + 1)).filter(Boolean);
-        }
-        return [];
-    }
-
-    buildShareCardStatusCounts(results) {
-        return results.reduce((counts, item) => {
-            const result = item && item.result ? item.result : {};
-            const label = result.status_label || this.getStatusLabel(result.verdict);
-            counts[label] = (counts[label] || 0) + 1;
-            return counts;
-        }, {});
-    }
-
-    getShareCardStatusAccent(label) {
-        const normalized = String(label || '').toLowerCase();
-        if (normalized.includes('verified') || normalized === 'true') return '#34b887';
-        if (normalized.includes('misleading') || normalized === 'false') return '#e56b63';
-        if (normalized.includes('partly')) return '#7db2cf';
-        if (normalized.includes('unverifiable')) return '#9e978b';
-        return '#e39d42';
-    }
-
-    drawShareCardStatChip(ctx, text, x, y, accent) {
-        ctx.font = '700 19px Inter, sans-serif';
-        const paddingX = 18;
-        const chipWidth = this.measureShareCardStatChip(ctx, text);
-        this.drawRoundedRect(ctx, x, y - 24, chipWidth, 36, 18, 'rgba(244, 240, 231, 0.065)', `${accent}80`);
-        ctx.fillStyle = accent;
-        ctx.fillText(text, x + paddingX, y);
-        return x + chipWidth + 12;
-    }
-
-    measureShareCardStatChip(ctx, text) {
-        ctx.font = '700 19px Inter, sans-serif';
-        return ctx.measureText(text).width + 36;
-    }
-
-    wrapCanvasText(ctx, text, x, y, maxWidth, lineHeight, maxLines = 4) {
-        const words = String(text || '').split(/\s+/).filter(Boolean);
-        let line = '';
-        let lines = 0;
-
-        for (let index = 0; index < words.length; index++) {
-            const testLine = line ? `${line} ${words[index]}` : words[index];
-            if (ctx.measureText(testLine).width > maxWidth && line) {
-                lines++;
-                if (lines >= maxLines) {
-                    ctx.fillText(`${line.replace(/[.,;:!?]?$/, '')}...`, x, y);
-                    return y + lineHeight;
-                }
-                ctx.fillText(line, x, y);
-                line = words[index];
-                y += lineHeight;
-            } else {
-                line = testLine;
-            }
-        }
-
-        if (line) {
-            ctx.fillText(line, x, y);
-            y += lineHeight;
-        }
-        return y;
     }
 
     flashReportButton(button, text) {
@@ -1793,7 +1311,7 @@ class FactCheckerApp {
         const friendlyMessage = this.getFriendlyErrorMessage(message);
         this.updateResultsHeader('Check blocked', false);
         this.resultsContainer.innerHTML = `
-            <div class="claim-result false">
+            <div class="analysis-error-card" role="alert">
                 <div class="explanation">
                     <i class="fas fa-exclamation-triangle"></i>
                     <strong>Error:</strong> ${this.escapeHtml(friendlyMessage)}
@@ -1801,9 +1319,436 @@ class FactCheckerApp {
             </div>
         `;
         this.resultsSection.classList.remove('hidden');
+        this.mainScrollable.scrollTo({ top: 0, behavior: 'instant' });
     }
 }
 
+
+function evidenceRating(quality) {
+    return ['strong', 'moderate', 'limited'].includes(quality)
+        ? quality[0].toUpperCase() + quality.slice(1) + ' evidence' : '';
+}
+
+function verdictLoop() {
+    const path = Array.from({ length: 721 }, (_, step) => {
+        const angle = step * Math.PI / 360;
+        const radius = 72 + 21 * Math.cos(12 * angle);
+        return `${step ? 'L' : 'M'}${(radius * Math.cos(angle)).toFixed(2)} ${(radius * Math.sin(angle)).toFixed(2)}`;
+    }).join('');
+    return path + 'Z';
+}
+
+function verdictTone(status) {
+    if (status === 'Verified') return 'verified';
+    if (status === 'Partly true') return 'partly';
+    if (status === 'Misleading') return 'misleading';
+    return 'uncertain';
+}
+
+function fitCardText(ctx, text, width, height, family, weight, maxSize, minSize, leading = 1.2, balance = false) {
+    const normalized = String(text ?? '').replace(/\s+/g, ' ').trim();
+    const lo = Math.max(1, Math.floor(minSize));
+    const hi = Math.max(lo, Math.floor(maxSize));
+    const fontFor = (size) => `${weight} ${size}px ${family}`;
+    const out = (size, lines) => ({ lines, size, lineHeight: size * leading, font: fontFor(size) });
+    if (!normalized || width <= 0 || height <= 0 || leading <= 0) return out(lo, []);
+
+    const seg = typeof Intl !== 'undefined' && Intl.Segmenter
+        ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+    const split = (s) => seg ? Array.from(seg.segment(s), (p) => p.segment) : Array.from(s);
+    const words = normalized.split(' ');
+    const prevFont = ctx.font;
+
+    try {
+        const w = (s) => ctx.measureText(s).width;
+        ctx.font = fontFor(lo);
+        const splittable = new Set(words.filter((word) => w(word) > width));
+
+        const wrap = (size, maxLines, force, limit = width) => {
+            if (maxLines < 1) return null;
+            ctx.font = fontFor(size);
+            const lines = [];
+            let line = '';
+            for (const word of words) {
+                const next = line ? `${line} ${word}` : word;
+                if (w(next) <= limit) { line = next; continue; }
+                if (line) {
+                    lines.push(line); line = '';
+                    if (lines.length >= maxLines) return null;
+                }
+                if (w(word) <= limit) { line = word; continue; }
+                if (!force && !splittable.has(word)) return null;
+                const parts = split(word);
+                for (let i = 0; i < parts.length; ) {
+                    let chunk = parts[i++];
+                    if (!force && w(chunk) > width) return null;
+                    while (i < parts.length && w(chunk + parts[i]) <= width) chunk += parts[i++];
+                    if (i < parts.length) {
+                        lines.push(chunk);
+                        if (lines.length >= maxLines) return null;
+                    } else line = chunk;
+                }
+            }
+            if (line) lines.push(line);
+            return lines;
+        };
+
+        let low = lo, high = hi, best = null;
+        while (low <= high) {
+            const mid = (low + high) >> 1;
+            const lines = wrap(mid, Math.floor(height / (mid * leading)), false);
+            if (lines) { best = { size: mid, lines }; low = mid + 1; }
+            else high = mid - 1;
+        }
+        if (best) {
+            // Balance the lines of a short explanation without changing its type size.
+            if (balance && best.lines.length > 1 && !splittable.size) {
+                let left = 0, right = width;
+                while (right - left > 4) {
+                    const mid = (left + right) / 2;
+                    const lines = wrap(best.size, best.lines.length, false, mid);
+                    if (lines) { best.lines = lines; right = mid; }
+                    else left = mid;
+                }
+            }
+            return out(best.size, best.lines);
+        }
+
+        const maxLines = Math.floor(height / (lo * leading));
+        if (maxLines < 1) return out(lo, []);
+        const all = wrap(lo, Infinity, true);
+        if (all.length <= maxLines) return out(lo, all);
+
+        const kept = all.slice(0, maxLines);
+        const parts = split(kept[maxLines - 1]);
+        const ending = normalized.startsWith('“') && normalized.endsWith('”') ? '…”' : '…';
+        let a = 0, b = parts.length;
+        while (a < b) {
+            const mid = (a + b + 1) >> 1;
+            if (w(parts.slice(0, mid).join('').trimEnd() + ending) <= width) a = mid;
+            else b = mid - 1;
+        }
+        kept[maxLines - 1] = parts.slice(0, a).join('').trimEnd() + ending;
+        return out(lo, kept);
+    } finally { ctx.font = prevFont; }
+}
+
+// Share images use a fixed print layout, independent of the screen size and theme.
+const cardSerif = '"Cormorant Garamond", Georgia, serif';
+const cardSans = 'Outfit, Arial, sans-serif';
+const cardBody = 'Inter, Arial, sans-serif';
+
+class ShareCard {
+    constructor(claims) {
+        this.canvas = document.createElement('canvas');
+        this.canvas.width = 1200;
+        this.canvas.height = 1600;
+        this.ctx = this.canvas.getContext('2d');
+        this.claims = claims;
+        this.paper = '#f4f0e7';
+        this.panel = '#1c1b18';
+        this.sky = '#10100f';
+        this.body = '#d5d1c9';
+        this.muted = '#b1aca3';
+        this.gold = '#e5bf7e';
+    }
+
+    render(timestamp, count) {
+        const {ctx, claims, paper, muted} = this;
+        const sources = [...new Set(claims.flatMap(item => item.sources))];
+        ctx.fillStyle = this.sky;
+        ctx.fillRect(0, 0, 1200, 1600);
+        if (count === 1) {
+            this.single(claims[0], sources.length ? 1318 : 1450);
+        } else {
+            this.landscape(278, .55);
+            this.collection(sources.length ? 1307 : 1434);
+        }
+        this.wordmark();
+        const shown = count > claims.length ? claims.length + ' OF ' : '';
+        const heading = count === 1
+            ? (claims[0].image ? 'IMAGE CHECK' : 'FACT CHECK')
+            : shown + count + ' CLAIMS CHECKED';
+        this.label(heading, 1130, 103, 'right');
+        if (sources.length) this.sourceLine(sources);
+        ctx.fillStyle = '#f4f0e738';
+        if (count === 1) ctx.fillRect(70, 151, 1060, 2);
+        ctx.fillRect(70, 1467, 1060, 2);
+        const date = new Date((timestamp || Date.now() / 1000) * 1000);
+        ctx.fillStyle = muted;
+        ctx.font = '400 32px ' + cardBody;
+        ctx.fillText(date.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }), 70, 1545);
+        ctx.textAlign = 'right';
+        ctx.fillStyle = paper;
+        ctx.font = '500 36px ' + cardSans;
+        ctx.fillText('veritycheck.app', 1130, 1545);
+        return this.canvas;
+    }
+
+    wordmark() {
+        const {ctx, paper, gold} = this;
+        ctx.save();
+        ctx.translate(54, 32);
+        ctx.scale(2.7, 2.7);
+        const paths = document.querySelectorAll('.brand-logo-svg path');
+        ctx.fillStyle = paper;
+        ctx.fill(new Path2D(paths[0].getAttribute('d')));
+        ctx.strokeStyle = gold;
+        ctx.lineWidth = 2.8;
+        ctx.lineCap = 'round';
+        ctx.stroke(new Path2D(paths[1].getAttribute('d')));
+        ctx.font = '600 26px ' + cardSerif;
+        ctx.fillText('erity', 38, 31);
+        ctx.restore();
+    }
+
+    label(text, x, y, align = 'left') {
+        const {ctx} = this;
+        ctx.save();
+        ctx.fillStyle = this.gold;
+        ctx.textAlign = align;
+        ctx.font = '600 29px ' + cardSans;
+        ctx.letterSpacing = '3.5px';
+        ctx.fillText(text, x, y);
+        ctx.restore();
+    }
+
+    text(value, x, y, width, height, family, weight, max, min, color, align = 'left', leading = 1.1) {
+        if (!value) return;
+        const {ctx} = this;
+        const block = fitCardText(ctx, value, width, height, family, weight, max, min, leading, family === cardSerif || family === cardBody);
+        this.drawLines(block, x, y, height, color, align);
+    }
+
+    drawLines({font, lines, lineHeight, size}, x, y, height, color, align = 'left') {
+        const {ctx} = this;
+        ctx.font = font;
+        ctx.fillStyle = color;
+        ctx.textAlign = align;
+        const offset = (height - lines.length * lineHeight) / 2;
+        const start = y + offset + lineHeight / 2 + size * .32;
+        lines.forEach((line, i) => ctx.fillText(line, x, start + i * lineHeight));
+        ctx.textAlign = 'left';
+    }
+
+    box(x, y, width, height) {
+        const {ctx} = this;
+        ctx.beginPath();
+        ctx.roundRect(x, y, width, height, 32);
+        ctx.fillStyle = this.panel;
+        ctx.fill();
+    }
+
+    single(item, bottom) {
+        const {ctx, paper} = this;
+        const {status, claim, confidence, explanation} = item;
+        const quote = /^[“"]/.test(claim) ? claim : '“' + claim + '”';
+        // Short findings leave more space for the horizon and headline.
+        const body = fitCardText(ctx, explanation, 1060, 304, cardBody, 400, 46, 34, 1.34, true);
+        const bandHeight = 254;
+        const findingOffset = bandHeight + 106;
+        const band = bottom - Math.max(167, body.lines.length * body.lineHeight) - findingOffset;
+        const headline = fitCardText(ctx, quote, 1060, 324, cardSerif, 600, 57, 43, 1.02);
+        const desiredHeight = Math.max(186, headline.lines.length * headline.lineHeight);
+        // Let long headlines take space from the horizon.
+        const headlineTop = 210;
+        const artworkHeight = Math.max(138, Math.min(216, band - headlineTop - desiredHeight));
+        this.landscape(band, artworkHeight / 190);
+        this.text(quote, 600, headlineTop, 1060, band - headlineTop - artworkHeight, cardSerif, 600, 154, 43, paper, 'center', 1.02);
+
+        ctx.fillStyle = item.paper;
+        ctx.fillRect(0, band, 1200, bandHeight);
+        this.seal(item, 204, band + bandHeight / 2, 184);
+        this.text(status, 350, band + (confidence ? 31 : 67), 780, 120,
+            cardSans, 600, 106, 52, item.ink, 'left', 1.01);
+        this.text(confidence, 356, band + 152, 740, 58, cardBody, 500, 40, 32, item.ink);
+
+        const findings = band + findingOffset;
+        this.label('WHAT WE FOUND', 70, findings - 27);
+        this.text(item.rating, 1130, findings - 67, 498, 52, cardBody, 400, 31, 26, this.muted, 'right');
+        this.drawLines(body, 70, findings, bottom - findings, paper);
+    }
+
+    sourceLine(sources) {
+        this.label(sources.length === 1 ? 'SOURCE' : 'SOURCES', 70, 1400);
+        // Keep domain names intact, with separators only between names on the same line.
+        const {ctx} = this;
+        ctx.fillStyle = this.muted;
+        for (let visible = Math.min(sources.length, 6); visible >= 0; visible--) {
+            const rest = sources.length - visible;
+            const names = sources.slice(0, visible);
+            if (rest) names.push(visible ? '+' + rest + ' more' : rest + ' cited');
+            for (let size = 34; size >= 29; size--) {
+                ctx.font = '400 ' + size + 'px ' + cardBody;
+                const lines = [];
+                for (const name of names) {
+                    const next = [lines.at(-1), name].join(' · ');
+                    if (lines.length && ctx.measureText(next).width <= 812) lines[lines.length - 1] = next;
+                    else lines.push(name);
+                }
+                if (lines.length > 2 || lines.some(line => ctx.measureText(line).width > 812)) continue;
+                lines.forEach((line, i) => ctx.fillText(line, 308, (lines.length === 1 ? 1397 : 1374) + i * 46));
+                return;
+            }
+        }
+    }
+
+    collection(bottom) {
+        const {claims} = this;
+        const n = claims.length;
+        const rows = n === 2 ? 2 : Math.ceil(n / 2);
+        const height = (bottom - 303 - 20 * (rows - 1)) / rows;
+        claims.forEach((item, i) => {
+            const wide = n === 2 || (i === 0 && n % 2);
+            const cell = n === 2 ? i * 2 : i + n % 2;
+            const y = 303 + Math.floor(cell / 2) * (height + 20);
+            const x = wide ? 48 : 48 + cell % 2 * 562;
+            this.tile(item, x, y, wide ? 1104 : 542, height);
+        });
+    }
+
+    tile(item, x, y, width, height) {
+        const wide = width > 600;
+        const detail = this.claims.length === 2 ? 172 : 0;
+        const featured = wide && !detail;
+        const pad = wide ? 44 : 32;
+        const footer = Math.min(144, height * .39);
+        const base = y + height - footer;
+        this.box(x, y, width, height);
+        const claim = featured && !/^[“"]/.test(item.claim) ? '“' + item.claim + '”' : item.claim;
+        this.text(claim, featured ? x + width / 2 : x + pad, y + 14, width - 2 * pad, height - footer - detail - 26,
+            cardSerif, featured ? 600 : 500, featured ? 132 : wide ? 72 : 64, 33, this.paper, featured ? 'center' : 'left', 1.06);
+        if (detail) {
+            this.text(item.explanation, x + pad, base - detail, width - 2 * pad, detail - 15,
+                cardBody, 400, 35, 29, this.body, 'left', 1.26);
+        }
+
+        const diameter = Math.min(footer - 16, wide ? 108 : 94);
+        const center = base + footer / 2 - 10;
+        this.seal(item, x + pad + diameter / 2, center, diameter, true);
+        const left = x + pad + diameter + 20;
+        const labelWidth = x + width - left - pad;
+        if (wide) {
+            const confidenceWidth = item.confidence ? 340 : 0;
+            this.text(item.status, left, center - 37, labelWidth - confidenceWidth, 74, cardSans, 600, 56, 32, item.paper);
+            this.text(item.confidence, x + width - pad, center - 30, 320, 60, cardBody, 400, 34, 23, this.muted, 'right');
+        } else {
+            const line = item.confidence ? 34 : 0;
+            const markHeight = Math.min(footer - line - 10, 56);
+            const top = center - (markHeight + line) / 2;
+            this.text(item.status, left, top, labelWidth, markHeight, cardSans, 600, 44, 24, item.paper, 'left', 1);
+            this.text(item.confidence, left, top + markHeight, labelWidth, line, cardBody, 400, 28, 22, this.muted);
+        }
+    }
+
+    seal(item, x, y, diameter, onDark = false) {
+        const {ctx} = this;
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.scale(diameter / 186, diameter / 186);
+        ctx.strokeStyle = onDark ? item.paper : item.ink;
+        this.loop ??= new Path2D(verdictLoop());
+        ctx.lineWidth = onDark ? 1.05 : .67;
+        ctx.globalAlpha = .76;
+        ctx.save();
+        for (let i = 0; i < 17; i++) {
+            ctx.stroke(this.loop);
+            ctx.rotate(1.02 * Math.PI / 180);
+        }
+        ctx.restore();
+        ctx.globalAlpha = 1;
+        // Keep the symbol legible at the smaller sizes used on dark bento tiles.
+        if (onDark) {
+            ctx.fillStyle = item.paper;
+            ctx.beginPath();
+            ctx.arc(0, 0, 44, 0, Math.PI * 2);
+            ctx.fill();
+        }
+        for (const radius of [44, 47]) {
+            ctx.beginPath();
+            ctx.arc(0, 0, radius, 0, Math.PI * 2);
+            ctx.stroke();
+        }
+        ctx.fillStyle = ctx.strokeStyle = item.ink;
+        if (onDark) ctx.scale(1.36, 1.36);
+        this.mark(item);
+        ctx.restore();
+    }
+
+    mark(item) {
+        const {ctx} = this;
+        const mark = document.getElementById('mark-' + item.tone);
+        if (item.tone === 'partly') {
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.arc(0, 0, 18, 0, 2 * Math.PI);
+            ctx.stroke();
+            ctx.fill(new Path2D(mark.querySelector('path').getAttribute('d')));
+        } else {
+            ctx.lineCap = ctx.lineJoin = 'round';
+            ctx.lineWidth = 6;
+            ctx.stroke(new Path2D(mark.getAttribute('d')));
+        }
+    }
+
+    landscape(bottom, scale) {
+        const {ctx, sky, gold} = this;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, 1200, bottom);
+        ctx.clip();
+        ctx.translate(600, bottom);
+        const center = -82 * scale;
+        const glow = ctx.createRadialGradient(0, center, 0, 0, center, 360 * scale);
+        glow.addColorStop(0, '#d699443b');
+        glow.addColorStop(1, '#d6994400');
+        ctx.fillStyle = glow;
+        ctx.fillRect(-600, -bottom, 1200, bottom);
+        // A narrow sunburst and a brushed gold disc sit behind both ridges.
+        ctx.save();
+        ctx.translate(0, center);
+        ctx.scale(scale, scale);
+        ctx.strokeStyle = gold;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        for (let i = 0; i < 64; i++) {
+            ctx.moveTo(0, -70);
+            ctx.lineTo(0, i % 4 === 0 ? -93 : -80);
+            ctx.rotate(Math.PI / 32);
+        }
+        ctx.stroke();
+        const sun = ctx.createLinearGradient(0, -62, 0, 28);
+        sun.addColorStop(0, '#ffe4ab');
+        sun.addColorStop(1, '#ca9148');
+        ctx.fillStyle = sun;
+        ctx.beginPath();
+        ctx.arc(0, 0, 62, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        // Scale the slopes separately so the sun stays round in a shallow header.
+        ctx.scale(1, scale);
+        const slopes = [
+            ['M-610 -128 C-344 -149 -103 -10 167 -89 S427 -145 610 -127', '#1f1c16', '#ac8a57'],
+            ['M-610 -62 C-320 -151 -88 -83 69 -51 S391 -113 610 -73', sky, gold],
+        ];
+        for (const [path, fill, edge] of slopes) {
+            ctx.fillStyle = fill;
+            ctx.fill(new Path2D(path + ' V10 H-610 Z'));
+            ctx.save();
+            const contour = new Path2D(path);
+            ctx.strokeStyle = edge;
+            for (let i = 0; i < 6; i++) {
+                ctx.globalAlpha = 1 - i * .16;
+                ctx.lineWidth = i ? 1.4 : 2.2;
+                ctx.stroke(contour);
+                ctx.translate(0, 7 + i * 1.5);
+            }
+            ctx.restore();
+        }
+        ctx.restore();
+    }
+}
 
 // --- MYSTICAL UI ENGINE ---
 class MysticalEngine {
@@ -2062,7 +2007,7 @@ class MysticalEngine {
         document.body.appendChild(ghost);
 
         // Match styles precisely
-        ghost.style.position = 'absolute';
+        ghost.style.position = 'fixed';
         ghost.style.left = rect.left + 'px';
         ghost.style.top = rect.top + 'px';
         ghost.style.width = rect.width + 'px';

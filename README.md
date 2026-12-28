@@ -17,7 +17,7 @@ Verity is a tool I built to verify online claims, articles, social posts, and im
 - **Claim Breakdown**: Verity shows which factual claims were detected and checked before showing the final verdicts.
 - **Clear Result States**: Verdicts are normalized into user-friendly states such as Verified, Misleading, Partly true, Needs more evidence, and Unverifiable.
 - **Evidence Transparency**: Results include evidence cards with source title, domain, tier, authority score, notes, snippets, and source links.
-- **Share Cards**: Export a polished PNG fact-check card from a compact export cluster with card style, download, and share controls. Multi-claim checks can be exported as Grid, Clean, or Spotlight card layouts.
+- **Share Cards** — Download or share a 1200 × 1600 PNG that adapts to a single claim or a report with multiple verdicts.
 - **Chrome Extension Frontend**: A Manifest V3 extension can fact-check the visible post while you browse social media, copy popup reports, and open selected text in the full web app from the right-click menu.
 - **Web Extraction**: Built-in scrapers to pull clean content from:
   - **Social Media**: Custom adapters for social media sites like X/Twitter or reddit.
@@ -46,7 +46,7 @@ These are the latest upgrades added to make Verity more trustworthy and product-
 - Added evidence cards that explain source strength with host, title, snippet, source tier, authority score, and notes.
 - Added normalized result states for clearer verdict language.
 - Added copy text and a single share-card export action in the main web app.
-- Improved share cards for multi-claim checks with selectable Grid, Clean, and Spotlight layouts, verdict breakdown chips, a remaining-claims callout for very long checks, and the `veritycheck.app` footer URL.
+- Multi-claim cards use a bento grid with up to eight claims in order, individual verdicts and a count when the full report contains more. Cards with one or two claims also include explanations.
 - Added right-click selected-text fact-checking support for the Chrome extension.
 - Added copyable extension reports and compact evidence chips in the popup.
 - Fixed provider routing so Groq is attempted first whenever a non-empty Groq key is configured.

@@ -696,14 +696,35 @@ img.gathering-prompt {
         animation: reveal-report 340ms cubic-bezier(0.32, 0, 0.2, 1);
     }
 
+    /* Move the visible cards together, keeping their gaps and scroll position intact. */
+    .main-scrollable:has(+ .results-mode):has(.claim-result) {
+        animation:
+            reveal-report 340ms cubic-bezier(0.32, 0, 0.2, 1),
+            settle-cards 660ms 160ms backwards;
+    }
+
     .bottom-area.results-mode {
-        animation: fade-in 410ms cubic-bezier(0.33, 0, 0.18, 1) 440ms backwards;
+        animation: reveal-actions 370ms cubic-bezier(0.33, 0, 0.18, 1) 450ms backwards;
     }
 }
 
 @keyframes reveal-report {
     from {
         opacity: 0;
+    }
+}
+
+@keyframes settle-cards {
+    from {
+        transform: scale(0.94);
+        animation-timing-function: cubic-bezier(0.36, 0, 0.26, 1);
+    }
+    62% {
+        transform: scale(1.008);
+        animation-timing-function: cubic-bezier(0.36, 0, 0.24, 1);
+    }
+    to {
+        transform: scale(1);
     }
 }
 
@@ -723,12 +744,14 @@ img.gathering-prompt {
     overflow-anchor: none;
 }
 
-@keyframes fade-in {
+@keyframes reveal-actions {
     from {
+        visibility: hidden;
         opacity: 0;
         transform: translateY(4px);
     }
     to {
+        visibility: visible;
         opacity: 1;
         transform: translateY(0);
     }

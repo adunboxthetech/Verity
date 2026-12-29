@@ -475,6 +475,8 @@ def _public_evidence_item(source: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     provider = _clean_text(str(source.get("search_provider") or ""))
     if provider:
         item["search_provider"] = provider
+    if source.get("publisher_name"):
+        item["publisher_name"] = _clean_text(str(source["publisher_name"]))
     return item
 
 
@@ -4420,6 +4422,8 @@ def _search_google_news_rss(
                 entry["publisher_url"] = publisher_url
             if publisher_host:
                 entry["publisher_host"] = publisher_host
+            if publisher_name:
+                entry["publisher_name"] = publisher_name
             items.append(entry)
             if len(items) >= max_results:
                 break
@@ -4504,6 +4508,7 @@ def _search_bing_news_rss(
                     "published_at": pub_iso,
                     "fetched_at": fetched_at,
                     "search_provider": "bing_news_rss",
+                    "publisher_name": publisher_name,
                 }
             )
             if len(items) >= max_results:
@@ -5046,6 +5051,14 @@ def _evaluate_claim_with_decision2(
     }
 
 
+_EXPLANATION_STYLE = (
+    "Start with the specific observation, measurement, or event that explains the verdict. "
+    "Write 1-2 short, neutral sentences, ideally under 40 words. Preserve qualifications "
+    "and uncertainty. Do not list publishers or domains in the explanation. They appear "
+    "separately in Sources. Include individual attribution only when essential to meaning. "
+)
+
+
 def _evaluate_claim_with_groq_fallback(
     claim: str, evidence_items: List[Dict[str, Any]]
 ) -> Dict[str, Any]:
@@ -5054,7 +5067,8 @@ def _evaluate_claim_with_groq_fallback(
         "Based ONLY on the evidence below, fact-check this claim. "
         "Absence of major-media coverage is NEVER FALSE — mark INSUFFICIENT EVIDENCE instead. "
         "Mark FALSE only if credible evidence directly contradicts the claim. "
-        'Return ONLY JSON: {"verdict":"TRUE|FALSE|PARTIALLY TRUE|INSUFFICIENT EVIDENCE|UNVERIFIABLE","confidence":75,"explanation":"1-2 sentences citing source domains"}.\n'
+        f"{_EXPLANATION_STYLE}"
+        'Return ONLY JSON: {"verdict":"TRUE|FALSE|PARTIALLY TRUE|INSUFFICIENT EVIDENCE|UNVERIFIABLE","confidence":75,"explanation":"..."}\n'
         f"Claim: {claim}\n"
         f"Evidence: {json.dumps(evidence_items[:5], ensure_ascii=False)}"
     )
@@ -5155,8 +5169,8 @@ def explain_single_claim_fast(
         f"Verdict is already determined as: {verdict} (sensitivity: {sensitivity}).\n"
         f"{note_line}"
         f"{verdict_guidance}"
-        "Write 1-2 concise, neutral sentences explaining why based ONLY on the evidence below. "
-        "Cite source domains/hosts that appear in the evidence. "
+        "Base your explanation ONLY on the evidence below. "
+        f"{_EXPLANATION_STYLE}"
         "Do NOT contradict the verdict, do NOT invent URLs, and never mention knowledge cutoffs or training data.\n"
         'Return ONLY JSON: {"explanation":"..."}\n'
         f"Claim: {claim}\n"

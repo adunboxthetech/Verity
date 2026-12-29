@@ -1203,11 +1203,6 @@ class FactCheckerApp {
             const tone = verdictTone(status);
             const evidence = Array.isArray(result.evidence) ? result.evidence : [];
             const sources = Array.isArray(result.sources) ? result.sources : [];
-            const hosts = (evidence.length ? evidence : sources).map(source => {
-                if (source?.host) return String(source.host).trim().toLowerCase().replace(/^www\./, '');
-                try { return new URL(source?.url || source).hostname.replace(/^www\./, ''); }
-                catch { return ''; }
-            });
             const score = result.confidence;
             return {
                 claim: String(item.claim || '').trim().replace(/^\[image\]\s*/i, '') || 'Unknown claim',
@@ -1220,7 +1215,7 @@ class FactCheckerApp {
                     ? Number(score) + '% confidence' : '',
                 explanation: result.explanation_pending || !result.explanation
                     ? result.policy_note || 'No detailed explanation available.' : result.explanation,
-                sources: hosts.filter(Boolean),
+                sources: (evidence.length ? evidence : sources).map(cardPublisher).filter(Boolean),
             };
         });
         return new ShareCard(claims).render(data.timestamp, results.length);
@@ -1438,6 +1433,31 @@ const cardSerif = '"Cormorant Garamond", Georgia, serif';
 const cardSans = 'Outfit, Arial, sans-serif';
 const cardBody = 'Inter, Arial, sans-serif';
 
+// Use known publishers for bare URLs. Keep unfamiliar domains identifiable.
+const cardPublishers = new Map([
+    ['nasa.gov', 'NASA'], ['esa.int', 'ESA'], ['isro.gov.in', 'ISRO'],
+    ['wikipedia.org', 'Wikipedia'], ['science.feedback.org', 'Science Feedback'],
+    ['astronomy.com', 'Astronomy'], ['scientificamerican.com', 'Scientific American'],
+    ['reuters.com', 'Reuters'], ['apnews.com', 'AP News'], ['bbc.com', 'BBC'],
+    ['bbc.co.uk', 'BBC'], ['bbcearth.com', 'BBC Earth'],
+    ['theguardian.com', 'The Guardian'], ['nytimes.com', 'The New York Times'],
+]);
+
+function cardPublisher(source) {
+    const name = String(source?.publisher_name || '').trim();
+    if (name) return name;
+    let host = source?.host;
+    if (!host) {
+        try { host = new URL(source?.url || source).hostname; }
+        catch { return ''; }
+    }
+    host = String(host).trim().toLowerCase().replace(/^www\./, '');
+    for (const [domain, publisher] of cardPublishers) {
+        if (host === domain || host.endsWith('.' + domain)) return publisher;
+    }
+    return host;
+}
+
 class ShareCard {
     constructor(claims) {
         this.canvas = document.createElement('canvas');
@@ -1458,11 +1478,12 @@ class ShareCard {
         const sources = [...new Set(claims.flatMap(item => item.sources))];
         ctx.fillStyle = this.sky;
         ctx.fillRect(0, 0, 1200, 1600);
+        const bottom = sources.length ? this.drawSources(sources) : 1434;
         if (count === 1) {
-            this.single(claims[0], sources.length ? 1318 : 1450);
+            this.single(claims[0], bottom);
         } else {
             this.landscape(278, .55);
-            this.collection(sources.length ? 1307 : 1434);
+            this.collection(bottom);
         }
         this.wordmark();
         const shown = count > claims.length ? claims.length + ' OF ' : '';
@@ -1470,7 +1491,6 @@ class ShareCard {
             ? (claims[0].image ? 'IMAGE CHECK' : 'FACT CHECK')
             : shown + count + ' CLAIMS CHECKED';
         this.label(heading, 1130, 103, 'right');
-        if (sources.length) this.sourceLine(sources);
         ctx.fillStyle = '#f4f0e738';
         if (count === 1) ctx.fillRect(70, 151, 1060, 2);
         ctx.fillRect(70, 1467, 1060, 2);
@@ -1544,10 +1564,10 @@ class ShareCard {
         const {status, claim, confidence, explanation} = item;
         const quote = /^[“"]/.test(claim) ? claim : '“' + claim + '”';
         // Short findings leave more space for the horizon and headline.
-        const body = fitCardText(ctx, explanation, 1060, 304, cardBody, 400, 46, 34, 1.34, true);
+        const body = fitCardText(ctx, explanation, 1060, 304, cardBody, 400, 40, 34, 1.42, true);
         const bandHeight = 254;
         const findingOffset = bandHeight + 106;
-        const band = bottom - Math.max(167, body.lines.length * body.lineHeight) - findingOffset;
+        const band = bottom - Math.max(124, body.lines.length * body.lineHeight) - findingOffset;
         const headline = fitCardText(ctx, quote, 1060, 324, cardSerif, 600, 57, 43, 1.02);
         const desiredHeight = Math.max(186, headline.lines.length * headline.lineHeight);
         // Let long headlines take space from the horizon.
@@ -1566,31 +1586,47 @@ class ShareCard {
         const findings = band + findingOffset;
         this.label('WHAT WE FOUND', 70, findings - 27);
         this.text(item.rating, 1130, findings - 67, 498, 52, cardBody, 400, 31, 26, this.muted, 'right');
-        this.drawLines(body, 70, findings, bottom - findings, paper);
+        this.drawLines(body, 70, findings, bottom - findings, this.body);
     }
 
-    sourceLine(sources) {
-        this.label(sources.length === 1 ? 'SOURCE' : 'SOURCES', 70, 1400);
-        // Keep domain names intact, with separators only between names on the same line.
+    drawSources(sources) {
+        // Reserve space from the footer up. Never split a publisher across lines.
         const {ctx} = this;
-        ctx.fillStyle = this.muted;
+        let lines = [];
         for (let visible = Math.min(sources.length, 6); visible >= 0; visible--) {
             const rest = sources.length - visible;
             const names = sources.slice(0, visible);
             if (rest) names.push(visible ? '+' + rest + ' more' : rest + ' cited');
-            for (let size = 34; size >= 29; size--) {
+            for (let size = 35; size >= 31; size--) {
                 ctx.font = '400 ' + size + 'px ' + cardBody;
-                const lines = [];
-                for (const name of names) {
-                    const next = [lines.at(-1), name].join(' · ');
-                    if (lines.length && ctx.measureText(next).width <= 812) lines[lines.length - 1] = next;
-                    else lines.push(name);
+                const row = names.join(' · ');
+                if (ctx.measureText(row).width <= 1060) {
+                    lines = [row];
+                    break;
                 }
-                if (lines.length > 2 || lines.some(line => ctx.measureText(line).width > 812)) continue;
-                lines.forEach((line, i) => ctx.fillText(line, 308, (lines.length === 1 ? 1397 : 1374) + i * 46));
-                return;
+                // Prefer a single line, then the most balanced two-line split.
+                if (size > 31) continue;
+                let best = 1060;
+                for (let i = 1; i < names.length; i++) {
+                    const pair = [names.slice(0, i).join(' · '), names.slice(i).join(' · ')];
+                    const widest = Math.max(...pair.map(line => ctx.measureText(line).width));
+                    if (widest <= best) {
+                        best = widest;
+                        lines = pair;
+                    }
+                }
             }
+            if (lines.length) break;
         }
+        const heading = 1358 - (lines.length - 1) * 45;
+        const singular = sources.length === 1;
+        this.label(singular ? 'SOURCE' : 'SOURCES', 70, heading);
+        const ruleStart = singular ? 240 : 260;
+        ctx.fillStyle = this.gold + '52';
+        ctx.fillRect(ruleStart, heading - 11, 1130 - ruleStart, 2);
+        ctx.fillStyle = this.muted;
+        lines.forEach((line, i) => ctx.fillText(line, 70, heading + 57 + i * 45));
+        return heading - 65;
     }
 
     collection(bottom) {

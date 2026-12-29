@@ -239,6 +239,7 @@ class FastPipelineTests(unittest.TestCase):
           <channel>
             <item>
               <title>First story</title>
+              <News:Source>NASA</News:Source>
               <link>https://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;url=https%3A%2F%2Fwww.nasa.gov%2Ffirst</link>
               <description>First snippet.</description>
             </item>
@@ -255,6 +256,9 @@ class FastPipelineTests(unittest.TestCase):
         with patch("api.core._get_http_session", return_value=fake_session):
             items = core._search_bing_news_rss("NASA space update", max_results=4)
         ranked = core._score_and_tag_evidence(items, "NASA space update")
+        by_url = {item["url"]: core._public_evidence_item(item) for item in ranked}
+        self.assertEqual(by_url["https://www.nasa.gov/first"]["publisher_name"], "NASA")
+        self.assertNotIn("publisher_name", by_url["https://www.esa.int/second"])
         self.assertEqual(
             {item["url"] for item in ranked},
             {"https://www.nasa.gov/first", "https://www.esa.int/second"},

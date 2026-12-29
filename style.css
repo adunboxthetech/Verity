@@ -51,13 +51,19 @@
     --uncertain-paper: #d2d9df;
     --uncertain-ink: #273442;
 
-    --radius-lg: 24px;
-    --radius-md: 16px;
-    --radius-sm: 8px;
+    --corner-scale: 1;
+    --radius-lg: calc(24px * var(--corner-scale));
+    --radius-md: calc(16px * var(--corner-scale));
+    --radius-sm: calc(8px * var(--corner-scale));
 
     --logo-check-start: #1c1915;
     --logo-check-mid: #876428;
     --logo-check-end: #c9a86a;
+}
+
+/* A squircle needs a longer curve to keep a similar inset at the diagonal. */
+@supports (corner-shape: squircle) {
+    :root { --corner-scale: 1.75; }
 }
 
 :root[data-theme="dark"] {
@@ -128,7 +134,7 @@ h5,
     font-family: "Outfit", system-ui, sans-serif;
 }
 
-/* Mystical Cloud WebGL & Particle Canvases */
+/* Continuous cloud and prompt motion */
 .webgl-cloud {
     position: fixed;
     inset: 0;
@@ -146,13 +152,15 @@ h5,
     opacity: 0.72;
 }
 
-.particle-canvas {
+.gathering-prompt {
     position: fixed;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    pointer-events: none !important;
-    z-index: 1;
+    pointer-events: none;
+    z-index: 11;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+    object-fit: cover;
+    will-change: transform, opacity;
 }
 
 /* App Layout */
@@ -191,7 +199,8 @@ h5,
 .brand-badge {
     width: 32px;
     height: 32px;
-    border-radius: 8px;
+    border-radius: var(--radius-sm);
+    corner-shape: squircle;
     background: var(--bg-secondary);
     border: 1px solid var(--glass-border);
     display: flex;
@@ -334,6 +343,7 @@ h5,
     -webkit-backdrop-filter: blur(24px);
     border: 1px solid var(--glass-border);
     border-radius: var(--radius-lg);
+    corner-shape: squircle;
     box-shadow: var(--glass-shadow);
     transition:
         border-color 0.3s ease,
@@ -346,6 +356,7 @@ h5,
     background: transparent;
     border: none;
     border-radius: var(--radius-lg);
+    corner-shape: squircle;
 }
 
 .floating-prompt .prompt-input {
@@ -360,12 +371,6 @@ h5,
 
 [data-theme="light"] .floating-prompt .prompt-input {
     text-shadow: none;
-}
-
-.floating-prompt.shattering .prompt-input {
-    color: transparent !important;
-    text-shadow: none !important;
-    caret-color: transparent;
 }
 
 .prompt-container {
@@ -520,11 +525,16 @@ h5,
     gap: 8px;
 }
 
+.image-preview .thumb,
+img.gathering-prompt {
+    border-radius: var(--radius-sm);
+    corner-shape: squircle;
+}
+
 .image-preview .thumb {
     position: relative;
     width: 80px;
     height: 80px;
-    border-radius: 8px;
     overflow: hidden;
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
     border: 1px solid var(--glass-border);
@@ -683,7 +693,7 @@ h5,
 /* Results */
 @media (prefers-reduced-motion: no-preference) {
     .main-scrollable:has(+ .results-mode) {
-        animation: reveal-report 340ms cubic-bezier(0.32, 0, 0.2, 1) 110ms backwards;
+        animation: reveal-report 340ms cubic-bezier(0.32, 0, 0.2, 1);
     }
 
     .bottom-area.results-mode {
@@ -704,7 +714,8 @@ h5,
     /* Match the scroll viewport to the cards so expanded reports keep rounded edges. */
     margin-inline: max(24px, 50% - 384px);
     padding-inline: 0;
-    border-radius: clamp(17px, 2.8vw, 22px);
+    border-radius: calc(clamp(17px, 2.8vw, 22px) * var(--corner-scale));
+    corner-shape: squircle;
 }
 
 .content-container:has(.results-section:not(.hidden)) {
@@ -761,7 +772,8 @@ h5,
     min-height: 40px;
     padding: 0 9px;
     border: 0;
-    border-radius: 10px;
+    border-radius: calc(10px * var(--corner-scale));
+    corner-shape: squircle;
     color: color-mix(in srgb, var(--text-main) 55%, var(--text-muted));
     background: transparent;
     cursor: pointer;
@@ -815,7 +827,8 @@ h5,
     flex-direction: column;
     gap: 10px;
     border: 1px solid var(--glass-border);
-    border-radius: 14px;
+    border-radius: calc(14px * var(--corner-scale));
+    corner-shape: squircle;
     background: rgba(255, 253, 248, 0.96);
     backdrop-filter: blur(20px);
     -webkit-backdrop-filter: blur(20px);
@@ -850,7 +863,6 @@ h5,
     width: 100%;
     padding: 0 10px;
     border: 1px solid var(--glass-border);
-    border-radius: 10px;
     color: var(--text-main);
     background: var(--surface-subtle);
     font-size: 0.82rem;
@@ -929,6 +941,7 @@ h5,
     background: var(--glass-bg);
     border: 1px solid var(--warning);
     border-radius: var(--radius-md);
+    corner-shape: squircle;
     line-height: 1.5;
 }
 
@@ -1043,16 +1056,18 @@ h5,
 
 .claim-result {
     --inset: clamp(18px, min(3.55cqi, 3dvh), 28px);
-    --curve: clamp(17px, 2.8cqi, 24px);
+    --curve: calc(clamp(17px, 2.8cqi, 24px) * var(--corner-scale));
     display: grid;
     grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr);
     gap: clamp(9px, 1.7cqi, 14px);
     border-radius: var(--curve);
+    corner-shape: squircle;
 }
 .claim-result > section {
     background: var(--result-bg);
     padding: var(--inset);
     border-radius: var(--curve);
+    corner-shape: squircle;
 }
 .claim-statement,
 .claim-finding {
@@ -1214,7 +1229,8 @@ h5,
     cursor: pointer;
     margin-inline: -10px;
     padding-inline: 10px;
-    border-radius: 10px;
+    border-radius: calc(10px * var(--corner-scale));
+    corner-shape: squircle;
     transition: background-color 150ms ease;
     gap: 12px;
     font-size: clamp(14px, 2.1cqi, 17px);
@@ -1347,7 +1363,8 @@ h5,
         padding: 4px 5px;
         flex-direction: column;
         min-height: 50px;
-        border-radius: 16px;
+        border-radius: var(--radius-md);
+        corner-shape: squircle;
     }
     .claim-tabs span {
         max-width: 100%;
@@ -1706,6 +1723,12 @@ h5,
 /* Keep space for the incoming summary after its placeholder is replaced. */
 .progressive-explanation {
     min-height: 5lh;
+}
+
+@container results (max-width: 420px) {
+    .progressive-explanation {
+        min-height: 6lh;
+    }
 }
 
 .explanation-pending {

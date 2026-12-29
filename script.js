@@ -324,20 +324,15 @@ class FactCheckerApp {
             return;
         }
 
-        if (typeof mysticalEngine === 'undefined' || mysticalEngine.reducedMotion.matches) {
-            this.executeFactCheck(text, hasImage);
-        } else if (hasImage) {
-            const imgElement = this.imagePreview.querySelector('img');
-            mysticalEngine.shatterImage(imgElement, () => this.executeFactCheck(text, hasImage));
-        } else {
-            mysticalEngine.shatterText(this.textInput, () => this.executeFactCheck(text, hasImage));
-        }
+        return this.executeFactCheck(text, hasImage);
     }
 
     async executeFactCheck(text, hasImage) {
         const controller = new AbortController();
         this.currentAbortController = controller;
         this.checkCancelled = false;
+        const prompt = hasImage ? this.imagePreview.querySelector('img') : this.textInput;
+        const gathered = mysticalEngine.gatherPrompt(prompt);
         this.showLoading();
         let reveal = false;
         try {
@@ -369,8 +364,11 @@ class FactCheckerApp {
             }
 
             const data = await response.json();
-            this.displayResults(data);
+            // A fast response should not cut off the prompt's trip to the center.
             reveal = Boolean(data.fact_check_results?.length);
+            if (reveal) await gathered;
+            if (controller.signal.aborted) return;
+            this.displayResults(data);
 
             if (data && data.explanations_pending && !this.checkCancelled) {
                 this.fetchExplanationsProgressive(data, controller.signal);
@@ -521,6 +519,7 @@ class FactCheckerApp {
         this.checkCancelled = true;
         if (this.currentAbortController) {
             this.currentAbortController.abort();
+            mysticalEngine.finishGather?.();
         }
     }
 
@@ -545,7 +544,6 @@ class FactCheckerApp {
         this.resultsContainer.replaceChildren();
         this.textInput.value = '';
         this.textInput.style.height = 'auto';
-        this.textInput.style.color = ''; // Restore text color after magical transition
         this.hideResults();
         if (this.welcomeSection) this.welcomeSection.classList.remove('hidden');
         // Exit results-mode: restore footer
@@ -1543,8 +1541,22 @@ class ShareCard {
 
     box(x, y, width, height) {
         const {ctx} = this;
+        // Match CSS squircle corners with symmetric cubics, flat at both edges.
+        const radius = Math.min(32 * 1.75, width / 2, height / 2);
+        const corners = [[x + width, y], [x + width, y + height], [x, y + height], [x, y]];
         ctx.beginPath();
-        ctx.roundRect(x, y, width, height, 32);
+        ctx.moveTo(x + radius, y);
+        corners.forEach(([cx, cy], index) => {
+            ctx.save();
+            ctx.translate(cx, cy);
+            ctx.rotate(index * Math.PI / 2);
+            ctx.scale(radius, radius);
+            ctx.lineTo(-1, 0);
+            ctx.bezierCurveTo(-0.562, 0, -0.318, 0, -0.159, 0.159);
+            ctx.bezierCurveTo(0, 0.318, 0, 0.562, 0, 1);
+            ctx.restore();
+        });
+        ctx.closePath();
         ctx.fillStyle = this.panel;
         ctx.fill();
     }
@@ -1780,21 +1792,10 @@ class ShareCard {
 class MysticalEngine {
     constructor() {
         this.webglCanvas = document.getElementById('webgl-cloud');
-        this.particleCanvas = document.getElementById('particleCanvas');
-        this.textInput = document.getElementById('textInput');
-        this.floatingPrompt = document.querySelector('.floating-prompt');
         this.reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-
-        if (!this.webglCanvas || !this.particleCanvas) return;
-
+        if (!this.webglCanvas) return;
         this.initWebGLCloud();
-        this.initParticleEngine();
-
-        // Handle window resize
-        window.addEventListener('resize', () => {
-            this.resizeWebGL();
-            this.resizeParticleCanvas();
-        });
+        window.addEventListener('resize', () => this.resizeWebGL());
     }
 
     initWebGLCloud() {
@@ -1813,7 +1814,6 @@ class MysticalEngine {
         const fragmentShader = `
             uniform float iTime;
             uniform vec2 iResolution;
-            uniform float intensity;
             uniform float loadingState;
             uniform float burst;
             uniform float waveRadius;
@@ -1861,51 +1861,48 @@ class MysticalEngine {
 
             void mainImage( out vec4 fragColor, in vec2 fragCoord ) {
                 vec2 uv = fragCoord/iResolution.xy;
-                vec2 centeredUv = uv - vec2(0.5, 0.5);
-                centeredUv.x *= iResolution.x/iResolution.y;
+                float aspect = iResolution.x / iResolution.y;
+                vec2 p = (uv - 0.5) * vec2(aspect, 1.0);
 
-                // Draw the existing wisps inward, then carry their texture outward.
-                float gather = smoothstep(0.0, 0.12, burst);
-                float drift = smoothstep(0.32, 0.9, burst);
-                float scale = 1.0 - 0.15 * gather + waveRadius * 1.6;
-                float rotAngle = iTime * 0.8; // Always rotate to prevent phase jumps
-                mat2 rot = mat2(cos(rotAngle), -sin(rotAngle), sin(rotAngle), cos(rotAngle));
+                // Lift the entire horizontal wave and gather its sides into the prompt.
+                float lift = loadingState;
+                // Let the leading haze float just past center while the wisps catch up.
+                float carry = 0.7 * pow(lift, 4.0) * (1.0 - lift);
+                float front = length(vec2(p.x * lift, uv.y - 0.5 * lift - carry)) - waveRadius;
 
-                // Keep the outgoing texture moving outward as the ambient layer returns.
-                vec2 ruv = mix(uv, centeredUv * rot / scale + vec2(0.5), max(loadingState, gather));
+                // The bottom arc meets the floor first in the middle, then farther
+                // out along each side. Keep that arc as the next ambient wave.
+                float contact = smoothstep(-0.20, 0.26, -uv.y - front) * lift;
+                float landed = mix(contact, 1.0, smoothstep(0.65, 1.0, burst));
+                float focus = lift * (1.0 - landed);
+                float edge = mix(front, -uv.y, landed);
+
+                // Carry one noise field through lift, expansion and horizontal flow.
+                // Its clock never restarts. At rest these coordinates equal uv.
+                vec2 flow = vec2(uv.x - 0.5, uv.y - 0.5 * lift);
+                flow *= mix(vec2(1.0), vec2(aspect, 1.0) * 1.45, lift) / (1.0 + 1.8 * waveRadius);
+                float angle = lift * (0.55 * sin(iTime * 0.85) + 0.35 * length(flow));
+                flow *= mat2(cos(angle), -sin(angle), sin(angle), cos(angle));
+                flow.x += 0.5;
+                flow = mix(flow, uv, smoothstep(0.04, 0.78, waveRadius));
+
                 float t = iTime * 0.3;
-                float n = cloudNoise(ruv, t);
-                vec3 finalCol = cloudColor(n, intensity);
-                float ambientMask = pow(1.0 - smoothstep(0.0, 0.8, uv.y), 1.5);
+                float n = cloudNoise(flow, t);
+                float opening = smoothstep(0.0, 0.20, waveRadius);
+                float crest = focus * opening;
+                float wisp = burst > 0.0 ? snoise(flow * 7.0 + vec2(t, -t)) : 0.0;
+                edge += crest * (0.18 * (n - 0.5) + 0.065 * wisp);
 
-                // Loading mask: circular in the center
-                float dist = length(centeredUv);
-                float loadingMask = 1.0 - smoothstep(0.05, 0.35, dist / scale);
-                loadingMask = pow(loadingMask, 1.2) * (n * 0.7 + 0.3);
-
-                if (burst > 0.0) {
-                    // Uneven, feathered crest with a clear wake behind it.
-                    float wisp = snoise(ruv * 8.0 + vec2(t, -t));
-                    float edge = dist - waveRadius + gather * (0.22 * (n - 0.5) + (0.062 + 0.06 * drift) * wisp);
-                    float crest = 1.0 - smoothstep(0.0, 0.12 + 0.08 * n, abs(edge));
-                    float density = clamp(0.22 + 0.64 * n + 0.34 * wisp, 0.0, 1.0);
-                    float light = gather * crest * density * mix(1.0, density, drift);
-                    loadingMask *= mix(1.0, smoothstep(-0.14, 0.05, edge), gather);
-                    loadingMask = mix(loadingMask, 0.92, light);
-                    finalCol = mix(finalCol, mix(uCol2, uCol3, n), light);
-                }
-
-                // Only sample both layers while they overlap. Thin wisps dissipate first.
-                if (burst > 0.12 && loadingState < 1.0) {
-                    float background = cloudNoise(uv, t);
-                    float haze = ambientMask * (background * 0.5 + 0.5) * 0.8 * (1.0 - loadingState);
-                    float mist = loadingMask * loadingState;
-                    vec3 color = cloudColor(background, 0.2) * haze + finalCol * mist;
-                    fragColor = vec4(color / max(haze + mist, 0.0001), haze + mist);
-                } else {
-                    float mask = mix(ambientMask * (n * 0.5 + 0.5), loadingMask, loadingState);
-                    fragColor = vec4(finalCol, mask * mix(0.8, 1.0, loadingState));
-                }
+                // As the lower crest bends, broaden it into the same soft wave
+                // that was behind the input. The upper and side crests travel offscreen.
+                float width = mix(0.8, mix(0.34, 0.17, opening), focus);
+                float band = 1.0 - smoothstep(0.0, width, abs(edge));
+                float density = mix(0.5 + 0.5 * n, 0.38 + 0.62 * n, focus);
+                float mask = pow(band, 1.5 - 0.3 * focus) * density;
+                mask *= mix(0.8, 1.0, focus) * (1.0 + 0.34 * crest * wisp);
+                vec3 color = cloudColor(n, 0.2 + 0.8 * focus);
+                color = mix(color, uCol3, crest * (0.18 + 0.12 * wisp));
+                fragColor = vec4(color, mask);
             }
 
             void main() {
@@ -1919,7 +1916,6 @@ class MysticalEngine {
         this.uniforms = {
             iTime: { value: 0 },
             iResolution: { value: new THREE.Vector2() },
-            intensity: { value: 0.2 },
             loadingState: { value: 0.0 },
             burst: { value: 0 },
             waveRadius: { value: 0 },
@@ -2015,222 +2011,85 @@ class MysticalEngine {
         step();
     }
 
-    // --- PARTICLE SHATTER EFFECT ---
-    initParticleEngine() {
-        this.ctx = this.particleCanvas.getContext('2d', { willReadFrequently: true });
-        this.particles = [];
-        this.resizeParticleCanvas();
-    }
-
-    resizeParticleCanvas() {
-        this.particleCanvas.width = window.innerWidth;
-        this.particleCanvas.height = window.innerHeight;
-    }
-
-    shatterText(textElement, onComplete) {
-        const rect = textElement.getBoundingClientRect();
-        const computed = window.getComputedStyle(textElement);
-
-        // Save the color before we hide it
-        const textColor = computed.color;
-
-        if (this.floatingPrompt) {
-            this.floatingPrompt.classList.add('shattering');
-        }
-
-        // Create a ghost div to hold the characters
-        const ghost = document.createElement('div');
-        this.inputGhost = ghost;
+    // The prompt and wave use the same progress, regardless of text length.
+    gatherPrompt(element) {
+        if (!element || !this.uniforms || this.reducedMotion.matches) return;
+        const image = element.tagName === 'IMG';
+        const rect = element.getBoundingClientRect();
+        const style = getComputedStyle(element);
+        const ghost = image ? element.cloneNode() : document.createElement('div');
+        ghost.setAttribute('aria-hidden', 'true');
+        ghost.className = 'gathering-prompt';
+        if (!image) ghost.textContent = element.value;
+        Object.assign(ghost.style, {
+            left: rect.left + 'px', top: rect.top + 'px',
+            width: image ? rect.width + 'px' : 'max-content',
+            maxWidth: rect.width + 'px', height: rect.height + 'px',
+            font: style.font, letterSpacing: style.letterSpacing, padding: style.padding,
+            color: style.color
+        });
         document.body.appendChild(ghost);
-
-        // Match styles precisely
-        ghost.style.position = 'fixed';
-        ghost.style.left = rect.left + 'px';
-        ghost.style.top = rect.top + 'px';
-        ghost.style.width = rect.width + 'px';
-        ghost.style.height = rect.height + 'px';
-        ghost.style.fontFamily = computed.fontFamily;
-        ghost.style.fontSize = computed.fontSize;
-        ghost.style.fontWeight = computed.fontWeight;
-        ghost.style.lineHeight = computed.lineHeight;
-        ghost.style.letterSpacing = computed.letterSpacing;
-        ghost.style.padding = computed.padding;
-        ghost.style.boxSizing = computed.boxSizing;
-        ghost.style.whiteSpace = 'pre-wrap';
-        ghost.style.wordWrap = 'break-word';
-        ghost.style.color = textColor; // Use the saved visible color
-        ghost.style.pointerEvents = 'none';
-        ghost.style.zIndex = '1000';
-
-        const text = textElement.value;
-        textElement.style.color = 'transparent'; // hide real text
-
-        // Wrap each character in a span
-        const spans = [];
-        for (let i = 0; i < text.length; i++) {
-            const char = text[i];
-            const span = document.createElement('span');
-            span.innerHTML = char === ' ' ? '&nbsp;' : char;
-            span.style.display = 'inline-block';
-            span.style.transition = 'transform 1.8s cubic-bezier(0.4, 0, 0.2, 1), opacity 1.8s ease, filter 1.8s ease';
-            ghost.appendChild(span);
-            spans.push(span);
-        }
-
-        // Force reflow to calculate positions
-        ghost.getBoundingClientRect();
-
-        // Record starting absolute positions
-        const positions = spans.map(span => {
-            const r = span.getBoundingClientRect();
-            return { left: r.left, top: r.top, width: r.width, height: r.height };
+        ghost.scrollTop = element.scrollTop;
+        const dx = innerWidth / 2 - rect.left - ghost.offsetWidth / 2;
+        const dy = innerHeight / 2 - rect.top - rect.height / 2;
+        // Lift first, then sweep inward. Limit the tilt on wider blocks of text.
+        const bend = Math.min(Math.abs(dy) * 0.2, 18 + Math.abs(dx) * 0.24);
+        const tilt = Math.min(3, 1200 / ghost.offsetWidth);
+        this.movePrompt = progress => {
+            const arc = Math.sin(Math.PI * progress);
+            const x = dx * progress - bend * arc;
+            const y = dy * progress;
+            const collapse = image ? progress : Math.max(0, 2 * progress - 1);
+            const scale = 1 - 0.74 * collapse ** 2 * (3 - 2 * collapse);
+            ghost.style.transform = `translate3d(${x}px, ${y}px, 0) rotate(${-tilt * arc}deg) scale(${scale})`;
+            ghost.style.opacity = 1 - progress ** 3;
+        };
+        return new Promise(resolve => {
+            this.finishGather = () => {
+                ghost.remove();
+                this.movePrompt = null;
+                this.finishGather = null;
+                resolve();
+            };
         });
-
-        // Switch to fixed positioning for independent animation
-        spans.forEach((span, i) => {
-            span.style.position = 'fixed';
-            span.style.left = positions[i].left + 'px';
-            span.style.top = positions[i].top + 'px';
-            span.style.margin = '0';
-        });
-
-        const cx = window.innerWidth / 2;
-        const cy = window.innerHeight / 2;
-
-        // Animate each character
-        requestAnimationFrame(() => {
-            requestAnimationFrame(() => {
-                spans.forEach((span, i) => {
-                    const dx = cx - positions[i].left - (positions[i].width / 2);
-                    const dy = cy - positions[i].top - (positions[i].height / 2);
-
-                    // Wave effect: slight delay based on index
-                    const delay = i * 15;
-                    span.style.transitionDelay = `${delay}ms`;
-
-                    // Calm, magical scatter: translate to center, scale down slightly, slight rotation
-                    const rX = (Math.random() - 0.5) * 40;
-                    const rY = (Math.random() - 0.5) * 40;
-                    const rRot = (Math.random() - 0.5) * 60;
-
-                    span.style.transform = `translate(${dx + rX}px, ${dy + rY}px) scale(0.3) rotate(${rRot}deg)`;
-                    span.style.opacity = '0';
-                    span.style.filter = 'blur(3px)';
-                });
-            });
-        });
-
-        // Cleanup
-        setTimeout(() => {
-            ghost.remove();
-        }, 2000 + text.length * 15);
-
-        // Start API request immediately while shatter animation runs visually.
-        if (onComplete) onComplete();
     }
 
-    shatterImage(imageElement, onComplete) {
-        if (!imageElement) {
-            if (onComplete) onComplete();
-            return;
-        }
-
-        const rect = imageElement.getBoundingClientRect();
-
-        if (this.floatingPrompt) {
-            this.floatingPrompt.classList.add('shattering');
-        }
-
-        // Hide entire image preview container smoothly
-        const previewContainer = imageElement.closest('.image-preview');
-        if (previewContainer) {
-            previewContainer.style.transition = 'opacity 0.5s ease';
-            previewContainer.style.opacity = '0';
-        } else {
-            imageElement.style.transition = 'opacity 0.5s ease';
-            imageElement.style.opacity = '0';
-        }
-
-        const ghost = document.createElement('img');
-        ghost.src = imageElement.src;
-        this.inputGhost = ghost;
-        document.body.appendChild(ghost);
-
-        ghost.style.position = 'fixed';
-        ghost.style.left = rect.left + 'px';
-        ghost.style.top = rect.top + 'px';
-        ghost.style.width = rect.width + 'px';
-        ghost.style.height = rect.height + 'px';
-        ghost.style.pointerEvents = 'none';
-        ghost.style.zIndex = '1000';
-        ghost.style.transition = 'transform 1.5s cubic-bezier(0.4, 0, 0.2, 1), opacity 1.5s ease, filter 1.5s ease';
-        ghost.style.borderRadius = window.getComputedStyle(imageElement).borderRadius;
-        ghost.style.objectFit = 'cover';
-
-        // Force reflow
-        ghost.getBoundingClientRect();
-
-        const cx = window.innerWidth / 2;
-        const cy = window.innerHeight / 2;
-
-        requestAnimationFrame(() => {
-            const dx = cx - rect.left - (rect.width / 2);
-            const dy = cy - rect.top - (rect.height / 2);
-
-            const rRot = (Math.random() - 0.5) * 60;
-            ghost.style.transform = `translate(${dx}px, ${dy}px) scale(0.1) rotate(${rRot}deg)`;
-            ghost.style.opacity = '0';
-            ghost.style.filter = 'blur(10px)';
-        });
-
-        setTimeout(() => {
-            ghost.remove();
-        }, 1600);
-
-        // Start API request immediately while image shatter animation runs visually.
-        if (onComplete) onComplete();
-    }
-
-    animateParticles() {
-        // Obsolete: canvas particle engine is replaced by DOM character animation
-        return;
-    }
-
-    // --- CLOUD LOADING ANIMATION ---
     setLoadingState(target, report = null) {
         if (!this.uniforms) return;
-        if (this.revealTarget) this.revealTarget.style.maskImage = '';
+        if (this.revealTarget) {
+            this.revealTarget.style.maskImage = '';
+            // New Check interrupted the outgoing wave. Don't replay the center cloud.
+            this.uniforms.loadingState.value = 0;
+        }
         this.revealTarget = report;
 
-        // Measure the visible scroll viewport, even for multi-screen reports.
         const height = window.innerHeight;
         const centerY = report ? height / 2 - report.offsetTop : 0;
         const reach = report ? Math.hypot(report.offsetWidth / 2, Math.max(centerY, report.offsetHeight - centerY)) : 0;
         const feather = Math.min(150, reach * 0.38);
         const initial = this.uniforms.loadingState.value;
         const start = performance.now();
-        const duration = report ? 1020 : 400;
-        const ease = x => x * x * (3 - 2 * x);
+        const duration = report ? 1180 : target ? 520 : 400;
+        const extent = Math.hypot(window.innerWidth / height, 1) / 2 + 0.28;
 
         this.loadingTween = now => {
-            const elapsed = Math.max(0, now - start);
-            const t = this.reducedMotion.matches ? 1 : Math.min(1, elapsed / duration);
-            let state = initial + (target - initial) * t;
-            let radius = 0;
-            if (report && t < 1) {
-                // Ease into the burst, then spend the last part of the motion coasting.
-                const release = Math.max(0, (t - 0.12) / 0.88);
-                radius = (reach + feather) * (1 - (1 - release) ** 4 * (1 + 4 * release));
-                report.style.maskImage = `radial-gradient(circle at 50% ${centerY}px,
-                    black ${radius - feather}px, transparent ${radius}px)`;
-                state = initial + (1 - initial) * ease(Math.min(1, t / 0.12));
-                state *= 1 - ease(Math.max(0, (t - 0.38) / 0.62));
+            const t = this.reducedMotion.matches ? 1 : Math.min(1, Math.max(0, now - start) / duration);
+            // Give the upward pull a quicker pickup and a longer glide into the center.
+            const progress = t * t * (3 - 2 * t) + (target ? 1.5 * t ** 2 * (1 - t) ** 2 : 0);
+            const releasing = report && t < 1;
+            // Let the front keep travelling to the viewport edges after the cards are readable.
+            const radius = releasing ? extent * (1 - (1 - t) ** 3 * (1 + 3 * t)) : 0;
+            if (releasing) {
+                const pixels = radius * height;
+                report.style.maskImage = pixels >= reach + feather ? '' :
+                    `radial-gradient(circle at 50% ${centerY}px, black ${pixels - feather}px, transparent ${pixels}px)`;
             }
-            this.uniforms.loadingState.value = state;
-            this.uniforms.intensity.value = 0.2 + 0.8 * state;
-            this.uniforms.burst.value = report && t < 1 ? t : 0;
-            this.uniforms.waveRadius.value = radius / height;
+            this.movePrompt?.(progress);
+            this.uniforms.loadingState.value = releasing ? 1 : initial + (target - initial) * progress;
+            this.uniforms.burst.value = releasing ? t : 0;
+            this.uniforms.waveRadius.value = radius;
             if (t === 1) {
+                this.finishGather?.();
                 if (report) report.style.maskImage = '';
                 this.revealTarget = null;
                 this.loadingTween = null;
@@ -2240,11 +2099,9 @@ class MysticalEngine {
     }
 
     startCloudLoading() {
+        this.setLoadingState(1);
         this.thoughtContainer = document.getElementById('thoughtBubbles');
         if (!this.thoughtContainer) return;
-
-        // Transition main WebGL cloud loading state
-        this.setLoadingState(1.0);
 
         // Thought bubble cycling
         this.bubbleMessages = [
@@ -2293,23 +2150,12 @@ class MysticalEngine {
         clearInterval(this.bubbleInterval);
         this.thoughtContainer?.replaceChildren();
 
-        // A cached response can arrive while letters are still flying across the page.
-        const ghost = this.inputGhost;
-        this.inputGhost = null;
-        if (ghost?.isConnected) {
-            ghost.animate([{ opacity: getComputedStyle(ghost).opacity }, { opacity: 0 }], 120)
-                .onfinish = () => ghost.remove();
-        }
         this.resetInput();
         this.setLoadingState(0, report);
     }
 
     resetInput() {
-        if (this.floatingPrompt) {
-            this.floatingPrompt.classList.remove('shattering');
-        }
-        this.textInput.style.color = '';
-        document.getElementById('imagePreview').style.opacity = '';
+        this.finishGather?.();
         if (this.revealTarget) this.setLoadingState(0);
     }
 }

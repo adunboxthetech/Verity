@@ -708,6 +708,10 @@ h5,
 .main-scrollable:has(+ .results-mode) {
     flex: 0 1 auto;
     margin-top: auto;
+    /* Match the scroll viewport to the cards so expanded reports keep rounded edges. */
+    margin-inline: max(24px, 50% - 384px);
+    padding-inline: 0;
+    border-radius: clamp(17px, 2.8vw, 22px);
 }
 
 .content-container:has(.results-section:not(.hidden)) {
@@ -990,7 +994,7 @@ h5,
     white-space: nowrap;
 }
 .claim-tabs button:hover,
-.claim-sources summary:hover {
+.claim-sources summary:is(:hover, :focus-visible) {
     background: var(--surface-hover);
 }
 .claim-tabs button[aria-selected="true"] {
@@ -1202,6 +1206,10 @@ h5,
     min-height: clamp(36px, 5dvh, 44px);
     list-style: none;
     cursor: pointer;
+    margin-inline: -10px;
+    padding-inline: 10px;
+    border-radius: 10px;
+    transition: background-color 150ms ease;
     gap: 12px;
     font-size: clamp(14px, 2.1cqi, 17px);
     line-height: 1.4;
@@ -1480,6 +1488,11 @@ h5,
         padding-right: calc(16px + env(safe-area-inset-right, 0px));
         -webkit-overflow-scrolling: touch;
         overscroll-behavior-y: contain;
+    }
+
+    .main-scrollable:has(+ .results-mode) {
+        margin-left: calc(16px + env(safe-area-inset-left, 0px));
+        margin-right: calc(16px + env(safe-area-inset-right, 0px));
     }
 
     .content-container {

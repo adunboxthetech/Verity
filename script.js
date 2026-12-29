@@ -324,14 +324,13 @@ class FactCheckerApp {
             return;
         }
 
-        // Trigger the magical text shatter animation first
-        if (hasImage && typeof mysticalEngine !== 'undefined') {
+        if (typeof mysticalEngine === 'undefined' || mysticalEngine.reducedMotion.matches) {
+            this.executeFactCheck(text, hasImage);
+        } else if (hasImage) {
             const imgElement = this.imagePreview.querySelector('img');
             mysticalEngine.shatterImage(imgElement, () => this.executeFactCheck(text, hasImage));
-        } else if (text && typeof mysticalEngine !== 'undefined') {
-            mysticalEngine.shatterText(this.textInput, () => this.executeFactCheck(text, hasImage));
         } else {
-            this.executeFactCheck(text, hasImage);
+            mysticalEngine.shatterText(this.textInput, () => this.executeFactCheck(text, hasImage));
         }
     }
 
@@ -340,6 +339,7 @@ class FactCheckerApp {
         this.currentAbortController = controller;
         this.checkCancelled = false;
         this.showLoading();
+        let reveal = false;
         try {
             let response;
             if (hasImage) {
@@ -370,6 +370,7 @@ class FactCheckerApp {
 
             const data = await response.json();
             this.displayResults(data);
+            reveal = Boolean(data.fact_check_results?.length);
 
             if (data && data.explanations_pending && !this.checkCancelled) {
                 this.fetchExplanationsProgressive(data, controller.signal);
@@ -381,7 +382,7 @@ class FactCheckerApp {
             console.error('Fact-check error:', error);
             this.showError(`Failed to fact-check: ${error.message}`);
         } finally {
-            this.hideLoading(this.checkCancelled);
+            this.hideLoading(this.checkCancelled, reveal);
         }
     }
 
@@ -589,7 +590,7 @@ class FactCheckerApp {
         }
     }
 
-    hideLoading(cancelled = false) {
+    hideLoading(cancelled, reveal) {
         this.isChecking = false;
         this.currentAbortController = null;
         if (this.bottomArea) this.bottomArea.classList.remove('checking-mode');
@@ -597,20 +598,14 @@ class FactCheckerApp {
         this.factCheckBtn.title = 'Fact Check Now';
         this.factCheckBtn.setAttribute('aria-label', 'Fact Check Now');
         this.updateFactCheckButtonState();
-        // Disperse cloud then hide loading section
+        this.loadingSection.classList.add('hidden');
+        if (cancelled && this.resultsSection.classList.contains('hidden') && this.welcomeSection) {
+            this.welcomeSection.classList.remove('hidden');
+        }
+
+        // Measure the final scroll viewport only after the loading layout is gone.
         if (typeof mysticalEngine !== 'undefined') {
-            mysticalEngine.disperseCloud(() => {
-                this.loadingSection.classList.add('hidden');
-                if (cancelled && this.resultsSection.classList.contains('hidden') && this.welcomeSection) {
-                    this.welcomeSection.classList.remove('hidden');
-                }
-            });
-            if (cancelled) mysticalEngine.resetInput();
-        } else {
-            this.loadingSection.classList.add('hidden');
-            if (cancelled && this.resultsSection.classList.contains('hidden') && this.welcomeSection) {
-                this.welcomeSection.classList.remove('hidden');
-            }
+            mysticalEngine.disperseCloud(reveal && !cancelled ? this.mainScrollable : null);
         }
     }
 
@@ -688,11 +683,6 @@ class FactCheckerApp {
         }
 
         this.resultsSection.classList.remove('hidden');
-
-        // Trigger cinematic reveal
-        if (typeof mysticalEngine !== 'undefined') {
-            mysticalEngine.triggerReveal();
-        }
 
         // Keep the report actions and New Check together below the scrollable area.
         if (this.bottomArea) this.bottomArea.classList.add('results-mode');
@@ -1014,7 +1004,7 @@ class FactCheckerApp {
             <section class="claim-report">
                 <div>
                     <h3>What we found</h3>
-                    <p aria-live="polite" class="explanation-text${isPendingExplanation ? ' explanation-pending' : ''}">${this.escapeHtml(explanation)}</p>
+                    <p aria-live="polite" class="explanation-text${isPendingExplanation ? ' progressive-explanation explanation-pending' : ''}">${this.escapeHtml(explanation)}</p>
                     ${context ? `<p class="claim-context">${context}</p>` : ''}
                 </div>
                 <div class="claim-sources">
@@ -1793,7 +1783,7 @@ class MysticalEngine {
         this.particleCanvas = document.getElementById('particleCanvas');
         this.textInput = document.getElementById('textInput');
         this.floatingPrompt = document.querySelector('.floating-prompt');
-        this.resultsSection = document.getElementById('resultsSection');
+        this.reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
         if (!this.webglCanvas || !this.particleCanvas) return;
 
@@ -1813,7 +1803,7 @@ class MysticalEngine {
         try {
             this.scene = new THREE.Scene();
             this.camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-            this.renderer = new THREE.WebGLRenderer({ canvas: this.webglCanvas, alpha: true, antialias: true });
+            this.renderer = new THREE.WebGLRenderer({ canvas: this.webglCanvas, alpha: true });
         } catch (e) {
             console.warn('WebGL not supported or disabled on device:', e);
             this.renderer = null;
@@ -1825,6 +1815,8 @@ class MysticalEngine {
             uniform vec2 iResolution;
             uniform float intensity;
             uniform float loadingState;
+            uniform float burst;
+            uniform float waveRadius;
             uniform vec3 uCol1;
             uniform vec3 uCol2;
             uniform vec3 uCol3;
@@ -1855,43 +1847,65 @@ class MysticalEngine {
                 return 130.0 * dot(m, g);
             }
 
+            float cloudNoise(vec2 p, float t) {
+                float n1 = snoise(p * 1.5 + vec2(t, t * 0.5));
+                float n2 = snoise(p * 3.0 - vec2(t * 1.2, t * 0.8));
+                float n3 = snoise(p * 5.0 + vec2(t * 0.5, -t));
+                return 0.5 + 0.25 * n1 + 0.125 * n2 + 0.0625 * n3;
+            }
+
+            vec3 cloudColor(float n, float strength) {
+                vec3 color = mix(uCol1, uCol2, smoothstep(0.2, 0.8, n));
+                return mix(color, uCol3, smoothstep(0.52, 1.0, n) * (0.48 + strength * 0.45));
+            }
+
             void mainImage( out vec4 fragColor, in vec2 fragCoord ) {
                 vec2 uv = fragCoord/iResolution.xy;
                 vec2 centeredUv = uv - vec2(0.5, 0.5);
                 centeredUv.x *= iResolution.x/iResolution.y;
 
-                float baseTime = iTime * 0.2;
+                // Draw the existing wisps inward, then carry their texture outward.
+                float gather = smoothstep(0.0, 0.12, burst);
+                float drift = smoothstep(0.32, 0.9, burst);
+                float scale = 1.0 - 0.15 * gather + waveRadius * 1.6;
                 float rotAngle = iTime * 0.8; // Always rotate to prevent phase jumps
                 mat2 rot = mat2(cos(rotAngle), -sin(rotAngle), sin(rotAngle), cos(rotAngle));
 
-                vec2 ruv = mix(uv, centeredUv * rot + vec2(0.5), loadingState);
-
-                float t = iTime * 0.3; // Constant time scale to prevent phase jumps
-
-                // Multilayer noise
-                float n1 = snoise(ruv * 1.5 + vec2(t, t * 0.5));
-                float n2 = snoise(ruv * 3.0 - vec2(t * 1.2, t * 0.8));
-                float n3 = snoise(ruv * 5.0 + vec2(t * 0.5, -t));
-
-                float n = n1 * 0.5 + n2 * 0.25 + n3 * 0.125;
-                n = n * 0.5 + 0.5; // map to 0-1
-
-                // Theme-aware palette: Obsidian/Bronze/Champagne (dark) or Limestone/Brass/Alabaster (light)
-                vec3 finalCol = mix(uCol1, uCol2, smoothstep(0.2, 0.8, n));
-                finalCol = mix(finalCol, uCol3, smoothstep(0.52, 1.0, n) * (0.48 + intensity * 0.45));
-
-                // Ambient mask: dense at bottom, fading up
-                float ambientMask = smoothstep(0.8, 0.0, fragCoord.y/iResolution.y);
-                ambientMask = pow(ambientMask, 1.5) * (n * 0.5 + 0.5);
+                // Keep the outgoing texture moving outward as the ambient layer returns.
+                vec2 ruv = mix(uv, centeredUv * rot / scale + vec2(0.5), max(loadingState, gather));
+                float t = iTime * 0.3;
+                float n = cloudNoise(ruv, t);
+                vec3 finalCol = cloudColor(n, intensity);
+                float ambientMask = pow(1.0 - smoothstep(0.0, 0.8, uv.y), 1.5);
 
                 // Loading mask: circular in the center
                 float dist = length(centeredUv);
-                float loadingMask = smoothstep(0.35, 0.05, dist);
+                float loadingMask = 1.0 - smoothstep(0.05, 0.35, dist / scale);
                 loadingMask = pow(loadingMask, 1.2) * (n * 0.7 + 0.3);
 
-                float mask = mix(ambientMask, loadingMask, loadingState);
+                if (burst > 0.0) {
+                    // Uneven, feathered crest with a clear wake behind it.
+                    float wisp = snoise(ruv * 8.0 + vec2(t, -t));
+                    float edge = dist - waveRadius + gather * (0.22 * (n - 0.5) + (0.062 + 0.06 * drift) * wisp);
+                    float crest = 1.0 - smoothstep(0.0, 0.12 + 0.08 * n, abs(edge));
+                    float density = clamp(0.22 + 0.64 * n + 0.34 * wisp, 0.0, 1.0);
+                    float light = gather * crest * density * mix(1.0, density, drift);
+                    loadingMask *= mix(1.0, smoothstep(-0.14, 0.05, edge), gather);
+                    loadingMask = mix(loadingMask, 0.92, light);
+                    finalCol = mix(finalCol, mix(uCol2, uCol3, n), light);
+                }
 
-                fragColor = vec4(finalCol, mask * mix(0.8, 1.0, loadingState));
+                // Only sample both layers while they overlap. Thin wisps dissipate first.
+                if (burst > 0.12 && loadingState < 1.0) {
+                    float background = cloudNoise(uv, t);
+                    float haze = ambientMask * (background * 0.5 + 0.5) * 0.8 * (1.0 - loadingState);
+                    float mist = loadingMask * loadingState;
+                    vec3 color = cloudColor(background, 0.2) * haze + finalCol * mist;
+                    fragColor = vec4(color / max(haze + mist, 0.0001), haze + mist);
+                } else {
+                    float mask = mix(ambientMask * (n * 0.5 + 0.5), loadingMask, loadingState);
+                    fragColor = vec4(finalCol, mask * mix(0.8, 1.0, loadingState));
+                }
             }
 
             void main() {
@@ -1907,6 +1921,8 @@ class MysticalEngine {
             iResolution: { value: new THREE.Vector2() },
             intensity: { value: 0.2 },
             loadingState: { value: 0.0 },
+            burst: { value: 0 },
+            waveRadius: { value: 0 },
             uCol1: { value: new THREE.Vector3(...palette.col1) },
             uCol2: { value: new THREE.Vector3(...palette.col2) },
             uCol3: { value: new THREE.Vector3(...palette.col3) }
@@ -1931,13 +1947,17 @@ class MysticalEngine {
 
     resizeWebGL() {
         if (!this.renderer) return;
-        this.renderer.setSize(window.innerWidth, window.innerHeight);
-        this.uniforms.iResolution.value.set(window.innerWidth, window.innerHeight);
+        // The cloud is all soft gradients. Shade a quarter as many pixels and
+        // let CSS stretch the canvas, keeping the overlying text at full resolution.
+        this.renderer.setSize(Math.ceil(window.innerWidth / 2), Math.ceil(window.innerHeight / 2), false);
+        this.renderer.getDrawingBufferSize(this.uniforms.iResolution.value);
     }
 
-    animateWebGL() {
-        requestAnimationFrame(() => this.animateWebGL());
-        this.uniforms.iTime.value = this.clock.getElapsedTime();
+    animateWebGL(now) {
+        requestAnimationFrame(next => this.animateWebGL(next));
+        // Update the mask and the shader before rendering the same frame.
+        this.loadingTween?.(now);
+        this.uniforms.iTime.value = this.reducedMotion.matches ? 0 : this.clock.getElapsedTime();
         this.renderer.render(this.scene, this.camera);
     }
 
@@ -1995,24 +2015,6 @@ class MysticalEngine {
         step();
     }
 
-    setCloudIntensity(high) {
-        if (!this.uniforms) return;
-        // Tween intensity
-        const target = high ? 1.0 : 0.2;
-        const current = this.uniforms.intensity.value;
-        const step = (target - current) * 0.05;
-
-        const tween = () => {
-            this.uniforms.intensity.value += step;
-            if (Math.abs(this.uniforms.intensity.value - target) > 0.01) {
-                requestAnimationFrame(tween);
-            } else {
-                this.uniforms.intensity.value = target;
-            }
-        };
-        tween();
-    }
-
     // --- PARTICLE SHATTER EFFECT ---
     initParticleEngine() {
         this.ctx = this.particleCanvas.getContext('2d', { willReadFrequently: true });
@@ -2036,10 +2038,9 @@ class MysticalEngine {
             this.floatingPrompt.classList.add('shattering');
         }
 
-        this.setCloudIntensity(true); // Intensify cloud during processing
-
         // Create a ghost div to hold the characters
         const ghost = document.createElement('div');
+        this.inputGhost = ghost;
         document.body.appendChild(ghost);
 
         // Match styles precisely
@@ -2140,8 +2141,6 @@ class MysticalEngine {
             this.floatingPrompt.classList.add('shattering');
         }
 
-        this.setCloudIntensity(true); // Intensify cloud during processing
-
         // Hide entire image preview container smoothly
         const previewContainer = imageElement.closest('.image-preview');
         if (previewContainer) {
@@ -2154,6 +2153,7 @@ class MysticalEngine {
 
         const ghost = document.createElement('img');
         ghost.src = imageElement.src;
+        this.inputGhost = ghost;
         document.body.appendChild(ghost);
 
         ghost.style.position = 'fixed';
@@ -2197,37 +2197,54 @@ class MysticalEngine {
     }
 
     // --- CLOUD LOADING ANIMATION ---
-    setLoadingState(target) {
+    setLoadingState(target, report = null) {
         if (!this.uniforms) return;
+        if (this.revealTarget) this.revealTarget.style.maskImage = '';
+        this.revealTarget = report;
 
-        // Stop any existing tween
-        if (this.loadingTween) {
-            cancelAnimationFrame(this.loadingTween);
-        }
+        // Measure the visible scroll viewport, even for multi-screen reports.
+        const height = window.innerHeight;
+        const centerY = report ? height / 2 - report.offsetTop : 0;
+        const reach = report ? Math.hypot(report.offsetWidth / 2, Math.max(centerY, report.offsetHeight - centerY)) : 0;
+        const feather = Math.min(150, reach * 0.38);
+        const initial = this.uniforms.loadingState.value;
+        const start = performance.now();
+        const duration = report ? 1020 : 400;
+        const ease = x => x * x * (3 - 2 * x);
 
-        const current = this.uniforms.loadingState.value;
-        const step = (target - current) * 0.04; // Smooth transition speed
-
-        const tween = () => {
-            this.uniforms.loadingState.value += step;
-            if (Math.abs(this.uniforms.loadingState.value - target) > 0.01) {
-                this.loadingTween = requestAnimationFrame(tween);
-            } else {
-                this.uniforms.loadingState.value = target;
+        this.loadingTween = now => {
+            const elapsed = Math.max(0, now - start);
+            const t = this.reducedMotion.matches ? 1 : Math.min(1, elapsed / duration);
+            let state = initial + (target - initial) * t;
+            let radius = 0;
+            if (report && t < 1) {
+                // Ease into the burst, then spend the last part of the motion coasting.
+                const release = Math.max(0, (t - 0.12) / 0.88);
+                radius = (reach + feather) * (1 - (1 - release) ** 4 * (1 + 4 * release));
+                report.style.maskImage = `radial-gradient(circle at 50% ${centerY}px,
+                    black ${radius - feather}px, transparent ${radius}px)`;
+                state = initial + (1 - initial) * ease(Math.min(1, t / 0.12));
+                state *= 1 - ease(Math.max(0, (t - 0.38) / 0.62));
+            }
+            this.uniforms.loadingState.value = state;
+            this.uniforms.intensity.value = 0.2 + 0.8 * state;
+            this.uniforms.burst.value = report && t < 1 ? t : 0;
+            this.uniforms.waveRadius.value = radius / height;
+            if (t === 1) {
+                if (report) report.style.maskImage = '';
+                this.revealTarget = null;
                 this.loadingTween = null;
             }
         };
-        tween();
+        this.loadingTween(start);
     }
 
     startCloudLoading() {
         this.thoughtContainer = document.getElementById('thoughtBubbles');
-        this.cloudOverlay = document.getElementById('cloudLoadingOverlay');
         if (!this.thoughtContainer) return;
 
         // Transition main WebGL cloud loading state
         this.setLoadingState(1.0);
-        this.cloudRunning = true;
 
         // Thought bubble cycling
         this.bubbleMessages = [
@@ -2249,10 +2266,7 @@ class MysticalEngine {
         this.bubbleIndex = 0;
         this.thoughtContainer.innerHTML = '';
         this._spawnBubble();
-        this.bubbleInterval = setInterval(() => {
-            if (!this.cloudRunning) return;
-            this._spawnBubble();
-        }, 2200);
+        this.bubbleInterval = setInterval(() => this._spawnBubble(), 2200);
     }
 
     _spawnBubble() {
@@ -2275,37 +2289,28 @@ class MysticalEngine {
         this.thoughtContainer.appendChild(bubble);
     }
 
-    disperseCloud(onComplete) {
-        this.cloudRunning = false;
-        if (this.bubbleInterval) { clearInterval(this.bubbleInterval); this.bubbleInterval = null; }
-        // Fade out bubbles
-        if (this.thoughtContainer) {
-            this.thoughtContainer.querySelectorAll('.thought-bubble').forEach(b => {
-                b.classList.add('fading');
-                setTimeout(() => b.remove(), 400);
-            });
+    disperseCloud(report) {
+        clearInterval(this.bubbleInterval);
+        this.thoughtContainer?.replaceChildren();
+
+        // A cached response can arrive while letters are still flying across the page.
+        const ghost = this.inputGhost;
+        this.inputGhost = null;
+        if (ghost?.isConnected) {
+            ghost.animate([{ opacity: getComputedStyle(ghost).opacity }, { opacity: 0 }], 120)
+                .onfinish = () => ghost.remove();
         }
-
-        // Return main WebGL cloud to ambient state without delaying results display.
-        this.setLoadingState(0.0);
-
-        if (onComplete) onComplete();
-    }
-
-    triggerReveal() {
-        this.setCloudIntensity(false);
-        if (this.resultsSection) {
-            this.resultsSection.classList.remove('revealing');
-            void this.resultsSection.offsetWidth;
-            this.resultsSection.classList.add('revealing');
-        }
+        this.resetInput();
+        this.setLoadingState(0, report);
     }
 
     resetInput() {
         if (this.floatingPrompt) {
             this.floatingPrompt.classList.remove('shattering');
         }
-        this.setCloudIntensity(false);
+        this.textInput.style.color = '';
+        document.getElementById('imagePreview').style.opacity = '';
+        if (this.revealTarget) this.setLoadingState(0);
     }
 }
 

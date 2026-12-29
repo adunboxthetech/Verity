@@ -155,24 +155,6 @@ h5,
     z-index: 1;
 }
 
-/* Cinematic Reveal Animation */
-.results-section.revealing {
-    animation: ethereal-reveal 1.2s cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
-}
-
-@keyframes ethereal-reveal {
-    0% {
-        opacity: 0;
-        filter: blur(15px);
-        transform: translateY(30px) scale(0.96);
-    }
-    100% {
-        opacity: 1;
-        filter: blur(0);
-        transform: translateY(0) scale(1);
-    }
-}
-
 /* App Layout */
 .app-wrapper {
     display: flex;
@@ -364,7 +346,6 @@ h5,
     background: transparent;
     border: none;
     border-radius: var(--radius-lg);
-    transition: all 0.3s ease;
 }
 
 .floating-prompt .prompt-input {
@@ -700,8 +681,20 @@ h5,
 }
 
 /* Results */
-.results-section {
-    animation: fade-in 0.5s ease;
+@media (prefers-reduced-motion: no-preference) {
+    .main-scrollable:has(+ .results-mode) {
+        animation: reveal-report 340ms cubic-bezier(0.32, 0, 0.2, 1) 110ms backwards;
+    }
+
+    .bottom-area.results-mode {
+        animation: fade-in 410ms cubic-bezier(0.33, 0, 0.18, 1) 440ms backwards;
+    }
+}
+
+@keyframes reveal-report {
+    from {
+        opacity: 0;
+    }
 }
 
 /* Keep the action row close to short reports. Long reports scroll above it. */
@@ -722,7 +715,7 @@ h5,
 @keyframes fade-in {
     from {
         opacity: 0;
-        transform: translateY(10px);
+        transform: translateY(4px);
     }
     to {
         opacity: 1;
@@ -893,8 +886,21 @@ h5,
 }
 
 @media (prefers-reduced-motion: reduce) {
+    .thought-bubble {
+        opacity: 1;
+        transform: none;
+    }
+
+    .thought-bubble.fading {
+        opacity: 0;
+    }
+
+    .thought-bubble,
+    .thought-bubble.fading,
+    .bottom-area.checking-mode .action-buttons,
+    .bottom-area.checking-mode .submit-btn,
     .export-popover {
-        animation: none;
+        animation: none !important;
     }
 }
 
@@ -1695,6 +1701,11 @@ h5,
 
 .explanation-text {
     transition: opacity 0.25s ease;
+}
+
+/* Keep space for the incoming summary after its placeholder is replaced. */
+.progressive-explanation {
+    min-height: 5lh;
 }
 
 .explanation-pending {

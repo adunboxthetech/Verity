@@ -104,6 +104,10 @@ BOILERPLATE_MARKERS = [
 ]
 
 MAX_TEXT_CHARS = 12000
+MAX_EXTRACTION_HTML_CHARS = 2_000_000
+MAX_EXTRACTION_CANDIDATES = 12
+MAX_BOILERPLATE_HEADINGS_CHECKED = 100
+MAX_FLAT_BOILERPLATE_CHARS = 1200
 MAX_TEXT_INPUT_CHARS = 20000
 MAX_EXTENSION_TEXT_CHARS = 9000
 MAX_CLAIMS = 6
@@ -1534,29 +1538,661 @@ def _extract_jsonld_images(items: List[dict]) -> List[str]:
     return images
 
 
+_NON_CONTENT_TAGS = {
+    "script",
+    "style",
+    "noscript",
+    "svg",
+    "canvas",
+    "template",
+    "iframe",
+    "object",
+    "embed",
+    "button",
+    "input",
+    "select",
+    "textarea",
+    "option",
+}
+_BOILERPLATE_STRUCTURAL_TAGS = {"nav", "footer", "aside"}
+_BOILERPLATE_ROLES = {
+    "navigation",
+    "banner",
+    "contentinfo",
+    "complementary",
+    "search",
+    "dialog",
+    "alertdialog",
+    "menu",
+    "menubar",
+    "toolbar",
+    "tablist",
+}
+_STRICT_CHROME_ATTR_RE = re.compile(
+    r"(?:^|[\s_-])(?:"
+    r"(?:top|side|main|sub|primary|secondary|site|global|page)?[-_ ]?nav(?:bar|igation)?|"
+    r"megamenu|submenu|menu|breadcrumb|breadcrumbs|"
+    r"site[-_ ]?header|global[-_ ]?header|masthead|"
+    r"site[-_ ]?footer|global[-_ ]?footer|footer|"
+    r"sidebar|rail|cookie|cookies|consent|gdpr|"
+    r"newsletter|subscribe|signup|sign[-_ ]?up|"
+    r"social[-_ ]?share|share[-_ ]?bar|share[-_ ]?links|share[-_ ]?buttons|sharing|"
+    r"advertisement|ad[-_ ]?slot|ad[-_ ]?unit|ad[-_ ]?container|"
+    r"outbrain|taboola|disqus|comments|comment[-_ ]?section|"
+    r"pagination|pager|skip[-_ ]?link|sr[-_ ]?only|screen[-_ ]?reader[-_ ]?text|"
+    r"visually[-_ ]?hidden|visuallyhidden"
+    r")(?:$|[\s_-])",
+    re.I,
+)
+_SOFT_BOILERPLATE_ATTR_RE = re.compile(
+    r"(?:^|[\s_-])(?:"
+    r"related|recommended|explore[-_ ]?more|more[-_ ]?stories|keep[-_ ]?reading|"
+    r"read[-_ ]?more|read[-_ ]?next|further[-_ ]?reading|"
+    r"resources?[-_ ]?(?:block|panel|grid|cards?|list|links?|hub|module|box)|"
+    r"featured[-_ ]?link[-_ ]?list|topic[-_ ]?cards?|"
+    r"promo|promotion|sponsored"
+    r")(?:$|[\s_-])",
+    re.I,
+)
+_BOILERPLATE_HEADING_RE = re.compile(
+    r"^(?:"
+    r"related(?:\s+(?:articles|posts|stories|links|content|topics|news|resources|videos|pages|reading))?|"
+    r"recommended(?:\s+(?:articles|posts|stories|links|content|reading|for you))?|"
+    r"suggested(?:\s+(?:articles|posts|stories|reading))?|"
+    r"you (?:may|might) also like|"
+    r"explore more|"
+    r"discover more(?:\s+(?:topics|stories|articles|pages)(?:\s+from\b.{0,40})?)?|"
+    r"latest (?:news|stories|articles|posts)|"
+    r"more to explore|"
+    r"more (?:stories|articles|news|topics|resources|links|from\b.{0,40}|on\b.{0,40})|"
+    r"keep (?:reading|exploring)|"
+    r"read (?:more|next)|"
+    r"further reading|"
+    r"see also|"
+    r"newsletter|"
+    r"subscribe(?:\s+now|\s+to\b.{0,40})?|"
+    r"sign up|"
+    r"follow us|"
+    r"share(?:\s+this(?:\s+(?:article|page|post|story))?)?|"
+    r"comments?|"
+    r"leave a (?:comment|reply)|"
+    r"cookie (?:settings|preferences|policy)|"
+    r"privacy choices|"
+    r"table of contents"
+    r")\s*:?$",
+    re.I,
+)
+_RESOURCE_HEADING_RE = re.compile(
+    r"^(?:learn more|(?:[\w'’&/-]+\s+){0,4}(?:resources|downloads|quick links|external links|useful links))\s*:?$",
+    re.I,
+)
+_RESOURCE_CLASS_RE = re.compile(
+    r"(?:^|[\s_-])(?:resources?|cards?|related|promo|downloads?|links?)(?:$|[\s_-])",
+    re.I,
+)
+_RESOURCE_COLLECTION_RE = re.compile(
+    r"\b(?:curated collection|resources for|explore\s+(?:a\s+)?(?:curated|posters|videos|fact sheets|images|guides|more)|"
+    r"browse\s+(?:archives|datasets|imagery|related|resources)|download\s+(?:educator|posters|pdfs?|fact sheets?)|"
+    r"educator toolkits?|fact sheets?|posters?|galleries)\b",
+    re.I,
+)
+_HEADING_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6")
+
+
+def _element_attr_text(el: Any) -> str:
+    classes = el.get("class") or []
+    class_str = " ".join(classes) if isinstance(classes, list) else str(classes)
+    el_id = str(el.get("id") or "")
+    return f"{class_str} {el_id}".strip()
+
+
+def _is_inside_tag(el: Any, tag_names: set) -> bool:
+    parent = getattr(el, "parent", None)
+    while parent is not None and getattr(parent, "name", None):
+        if parent.name in tag_names:
+            return True
+        if parent.name == "body":
+            break
+        parent = getattr(parent, "parent", None)
+    return False
+
+
+def _is_inside_primary_landmark(el: Any) -> bool:
+    parent = getattr(el, "parent", None)
+    while parent is not None and getattr(parent, "name", None):
+        role = str(parent.get("role") or "").strip().lower() if parent.attrs else ""
+        if parent.name in {"main", "article"} or role == "main":
+            return True
+        if parent.name == "body":
+            break
+        parent = getattr(parent, "parent", None)
+    return False
+
+
+def _heading_level(tag: Any) -> int:
+    name = getattr(tag, "name", "")
+    if len(name) == 2 and name[0] == "h" and name[1].isdigit():
+        return int(name[1])
+    return 7
+
+
+def _collect_protected_ids(soup: BeautifulSoup) -> set:
+    protected = set()
+    markers: List[Any] = []
+    markers.extend(soup.find_all("main"))
+    markers.extend(soup.find_all(attrs={"role": re.compile(r"^main$", re.I)}))
+    for h1 in soup.find_all("h1"):
+        if _is_inside_tag(h1, {"nav", "footer", "aside"}):
+            continue
+        if _is_inside_tag(h1, {"header"}) and not _is_inside_primary_landmark(h1):
+            continue
+        markers.append(h1)
+    for article in soup.find_all("article"):
+        role = str(article.get("role") or "").strip().lower()
+        if role not in _BOILERPLATE_ROLES and not _STRICT_CHROME_ATTR_RE.search(
+            _element_attr_text(article)
+        ):
+            markers.append(article)
+    for node in markers:
+        curr = node
+        while curr is not None and getattr(curr, "name", None):
+            node_id = id(curr)
+            if node_id in protected:
+                break
+            protected.add(node_id)
+            curr = getattr(curr, "parent", None)
+    return protected
+
+
+def _find_scope_info(node: Any, cap: int = 2000) -> Tuple[int, bool]:
+    scope = getattr(node, "parent", None)
+    while scope is not None and getattr(scope, "name", None):
+        role = str(scope.get("role") or "").strip().lower() if scope.attrs else ""
+        if scope.name in {"main", "article", "body"} or role == "main":
+            break
+        scope = getattr(scope, "parent", None)
+    if scope is None:
+        return 0, False
+    total = 0
+    for piece in scope.stripped_strings:
+        total += len(piece) + 1
+        if total >= cap:
+            total = cap
+            break
+    return total, scope.find("h1") is not None
+
+
+def _is_resource_collection_blurb(text: str) -> bool:
+    if not text or len(text) > 450:
+        return False
+    if re.search(r"\b\d+(?:\.\d+)?\s*(?:%|percent|metres?|meters?|km|miles?|people|years?)\b", text, re.I):
+        return False
+    return bool(_RESOURCE_COLLECTION_RE.search(text))
+
+
+def _has_table(nodes: List[Any]) -> bool:
+    return any(
+        getattr(node, "attrs", None) is not None
+        and (
+            getattr(node, "name", None) == "table"
+            or (hasattr(node, "find") and node.find("table") is not None)
+        )
+        for node in nodes
+    )
+
+
+def _is_link_card_module(nodes: List[Any], text: str) -> bool:
+    """Return True only for link/card modules with multiple links and high link density."""
+    if not text:
+        return False
+    link_count = 0
+    link_len = 0
+    for node in nodes:
+        if getattr(node, "attrs", None) is None:
+            continue
+        if getattr(node, "name", None) == "a":
+            link_count += 1
+            link_len += len(_clean_text(node.get_text(" ", strip=True)))
+        elif hasattr(node, "find_all"):
+            for link in node.find_all("a"):
+                link_count += 1
+                link_len += len(_clean_text(link.get_text(" ", strip=True)))
+    return link_count >= 2 and (link_len / max(1, len(text))) >= 0.55
+
+
+def _is_unmistakable_ancillary(
+    nodes: List[Any],
+    text: str,
+    is_resource_context: bool = False,
+) -> bool:
+    """Conservative ancillary filter: never drop tables or ordinary prose by tag/class/length."""
+    if _has_table(nodes):
+        return False
+    if _is_link_card_module(nodes, text):
+        return True
+    if is_resource_context and _is_resource_collection_blurb(text):
+        return True
+    return False
+
+
+def _looks_resource_only(soup: BeautifulSoup) -> bool:
+    headings = soup.find_all(_HEADING_TAGS, limit=MAX_BOILERPLATE_HEADINGS_CHECKED)
+    if not headings or any(h.name == "h1" for h in headings):
+        return False
+    first_heading = headings[0]
+    first_text = _clean_text(first_heading.get_text(" ", strip=True))
+    is_explicit = bool(_BOILERPLATE_HEADING_RE.match(first_text))
+    is_resource = (not is_explicit) and bool(_RESOURCE_HEADING_RE.match(first_text))
+    if not is_explicit and not is_resource:
+        return False
+    h_level = _heading_level(first_heading)
+    if any(
+        other is not first_heading and _heading_level(other) <= h_level
+        for other in headings[1:]
+    ):
+        return False
+    body_text = _clean_text(soup.get_text(" ", strip=True))
+    return _is_unmistakable_ancillary([soup], body_text, is_resource_context=is_resource)
+
+
+def _has_enough_remaining_text(scope_len: int, scope_has_h1: bool, removed_len: int) -> bool:
+    remaining = scope_len - removed_len
+    if remaining >= max(200, removed_len):
+        return True
+    return scope_has_h1 and remaining >= 80
+
+
+def _strip_boilerplate_headings(soup: BeautifulSoup, protected_ids: set) -> None:
+    headings = soup.find_all(["h2", "h3", "h4", "h5", "h6"], limit=MAX_BOILERPLATE_HEADINGS_CHECKED)
+    for heading in headings:
+        if heading.attrs is None:
+            continue
+        heading_text = _clean_text(heading.get_text(" ", strip=True))
+        if not heading_text or len(heading_text) > 100:
+            continue
+        is_explicit = bool(_BOILERPLATE_HEADING_RE.match(heading_text))
+        is_resource = (not is_explicit) and bool(_RESOURCE_HEADING_RE.match(heading_text))
+        if not is_explicit and not is_resource:
+            continue
+
+        h_level = _heading_level(heading)
+        # Walk up at most 5 levels to find a self-contained section/card/module wrapper.
+        target_container = None
+        curr = getattr(heading, "parent", None)
+        for _ in range(5):
+            if curr is None or not getattr(curr, "name", None) or curr.attrs is None:
+                break
+            role = str(curr.get("role") or "").strip().lower()
+            if (
+                curr.name in {"html", "body", "main"}
+                or role == "main"
+                or id(curr) in protected_ids
+            ):
+                break
+            if curr.name in {"section", "div", "article", "aside"}:
+                other_same_or_higher = any(
+                    other is not heading and _heading_level(other) <= h_level
+                    for other in curr.find_all(_HEADING_TAGS)
+                )
+                if not other_same_or_higher:
+                    target_container = curr
+                else:
+                    break
+            curr = getattr(curr, "parent", None)
+
+        if target_container is not None:
+            container_text = _clean_text(target_container.get_text(" ", strip=True))
+            if not _is_unmistakable_ancillary(
+                [target_container], container_text, is_resource_context=is_resource
+            ):
+                continue
+            if is_explicit:
+                target_container.decompose()
+                continue
+            scope_len, scope_has_h1 = _find_scope_info(target_container)
+            if _has_enough_remaining_text(scope_len, scope_has_h1, len(container_text)):
+                target_container.decompose()
+            continue
+
+        # Flat layout fallback: remove this heading and its following siblings up to
+        # the next heading of equal/higher level or section boundary.
+        slice_nodes = [heading]
+        for sib in heading.find_next_siblings():
+            if not getattr(sib, "name", None):
+                continue
+            if sib.name in {"main", "article", "section"}:
+                break
+            if sib.name in _HEADING_TAGS and _heading_level(sib) <= h_level:
+                break
+            if id(sib) in protected_ids:
+                break
+            slice_nodes.append(sib)
+
+        slice_text = _clean_text(
+            " ".join(node.get_text(" ", strip=True) for node in slice_nodes)
+        )
+        if len(slice_text) > MAX_FLAT_BOILERPLATE_CHARS:
+            continue
+        is_empty_heading = len(slice_nodes) == 1
+        if not is_empty_heading and not _is_unmistakable_ancillary(
+            slice_nodes, slice_text, is_resource_context=is_resource
+        ):
+            continue
+        if is_explicit:
+            for node in slice_nodes:
+                if node.attrs is not None:
+                    node.decompose()
+        else:
+            scope_len, scope_has_h1 = _find_scope_info(heading)
+            if _has_enough_remaining_text(scope_len, scope_has_h1, len(slice_text)):
+                for node in slice_nodes:
+                    if node.attrs is not None:
+                        node.decompose()
+
+
+def _strip_boilerplate(soup: BeautifulSoup) -> BeautifulSoup:
+    protected_ids = _collect_protected_ids(soup)
+
+    for el in soup.find_all(_NON_CONTENT_TAGS):
+        if el.attrs is not None:
+            el.decompose()
+
+    for el in soup.find_all(attrs={"hidden": True}):
+        if el.attrs is None or el.name in {"html", "body", "main"} or id(el) in protected_ids:
+            continue
+        role = str(el.get("role") or "").strip().lower()
+        if role == "tabpanel":
+            continue
+        el.decompose()
+
+    for el in soup.find_all(attrs={"aria-hidden": re.compile(r"^true$", re.I)}):
+        if el.attrs is None or el.name in {"html", "body", "main"} or id(el) in protected_ids:
+            continue
+        role = str(el.get("role") or "").strip().lower()
+        if role == "tabpanel":
+            continue
+        el.decompose()
+
+    for el in soup.find_all("form"):
+        if el.attrs is not None and id(el) not in protected_ids:
+            el.decompose()
+
+    for el in soup.find_all(_BOILERPLATE_STRUCTURAL_TAGS):
+        if el.attrs is not None and id(el) not in protected_ids:
+            el.decompose()
+
+    for el in soup.find_all(attrs={"role": True}):
+        if el.attrs is None or el.name in {"html", "body", "main"} or id(el) in protected_ids:
+            continue
+        role = str(el.get("role") or "").strip().lower()
+        if role in _BOILERPLATE_ROLES:
+            el.decompose()
+
+    for el in soup.find_all("header"):
+        if el.attrs is None or id(el) in protected_ids:
+            continue
+        if not _is_inside_primary_landmark(el):
+            el.decompose()
+
+    for el in soup.find_all(True):
+        if el.attrs is None or el.name in {"html", "body", "main"} or id(el) in protected_ids:
+            continue
+        attr_text = _element_attr_text(el)
+        if _STRICT_CHROME_ATTR_RE.search(attr_text):
+            el.decompose()
+        elif _SOFT_BOILERPLATE_ATTR_RE.search(attr_text):
+            el_text = _clean_text(el.get_text(" ", strip=True))
+            if _is_unmistakable_ancillary(
+                [el],
+                el_text,
+                is_resource_context=bool(_RESOURCE_CLASS_RE.search(attr_text)),
+            ):
+                el.decompose()
+
+    _strip_boilerplate_headings(soup, protected_ids)
+
+    return soup
+
+
+def _candidate_text_stats(node: Any, max_chars: int = MAX_TEXT_CHARS) -> Dict[str, Any]:
+    chunks: List[str] = []
+    total = 0
+    link_chars = 0
+    for raw_string in node.strings:
+        piece = " ".join(str(raw_string).split())
+        if not piece:
+            continue
+        chunks.append(piece)
+        piece_len = len(piece)
+        total += piece_len + 1
+        curr = getattr(raw_string, "parent", None)
+        while curr is not None and curr is not node:
+            if getattr(curr, "name", None) == "a":
+                link_chars += piece_len + 1
+                break
+            curr = getattr(curr, "parent", None)
+        if total >= max_chars + 200:
+            break
+
+    text = _clean_text(" ".join(chunks))
+    if len(text) > max_chars:
+        text = text[:max_chars].rsplit(" ", 1)[0].strip() or text[:max_chars].strip()
+    if not text:
+        return {
+            "text": "",
+            "length": 0,
+            "link_density": 1.0,
+            "effective_chars": 0,
+            "prose_chars": 0,
+            "has_h1": False,
+        }
+
+    denom = max(1, total)
+    link_density = min(1.0, link_chars / denom)
+    effective_chars = int(round(len(text) * (1.0 - min(link_density, 0.9))))
+
+    prose_chars = 0
+    for block in node.find_all(["p", "h1", "h2", "h3", "h4", "blockquote", "li", "dd"]):
+        if block.find(["p", "blockquote", "ul", "ol"]) is not None:
+            continue
+        bt = _clean_text(block.get_text(" ", strip=True))
+        if bt:
+            prose_chars += len(bt)
+            if prose_chars >= max_chars:
+                prose_chars = max_chars
+                break
+
+    return {
+        "text": text,
+        "length": len(text),
+        "link_density": link_density,
+        "effective_chars": effective_chars,
+        "prose_chars": prose_chars,
+        "has_h1": node.find("h1") is not None,
+    }
+
+
+def _collect_primary_candidates(soup: BeautifulSoup) -> List[Any]:
+    candidates: List[Any] = []
+    seen = set()
+
+    def _add(node: Any) -> None:
+        if len(candidates) >= MAX_EXTRACTION_CANDIDATES:
+            return
+        node_id = id(node)
+        if node_id in seen or node.attrs is None:
+            return
+        seen.add(node_id)
+        candidates.append(node)
+
+    for el in soup.find_all("main"):
+        _add(el)
+    for el in soup.find_all(attrs={"role": re.compile(r"^main$", re.I)}):
+        _add(el)
+    for el in soup.find_all("article"):
+        if not _is_inside_tag(el, {"article"}):
+            _add(el)
+    return candidates
+
+
+def _select_best_primary_candidate(
+    candidates: List[Any], include_node: bool = False
+) -> Optional[Any]:
+    scored: List[Tuple[Any, Dict[str, Any]]] = []
+    for node in candidates:
+        stats = _candidate_text_stats(node)
+        if stats["length"] > 0:
+            scored.append((node, stats))
+    if not scored:
+        return None
+
+    low_link = [pair for pair in scored if pair[1]["link_density"] <= 0.65]
+    pool = low_link or scored
+
+    best_node, best_stats = max(
+        pool,
+        key=lambda pair: (
+            pair[1]["effective_chars"],
+            pair[1]["prose_chars"],
+            1 if pair[1]["has_h1"] else 0,
+        ),
+    )
+
+    # Prefer a tighter <article> inside the winning <main> when it preserves the
+    # heading (or no h1 exists outside it) and keeps most of the clean content.
+    if best_node.name != "article":
+        for node, stats in pool:
+            if node is best_node or node.name != "article":
+                continue
+            if best_node not in node.parents:
+                continue
+            if stats["length"] < int(best_stats["length"] * 0.7):
+                continue
+            if stats["link_density"] > best_stats["link_density"] + 0.05:
+                continue
+            if best_stats["has_h1"] and not stats["has_h1"]:
+                continue
+            best_node, best_stats = node, stats
+            break
+
+    return (best_node, best_stats) if include_node else best_stats
+
+
 def _extract_body_text(html: str) -> str:
-    doc = Document(html)
-    summary_html = doc.summary()
-    soup = BeautifulSoup(summary_html, "lxml")
-    text = soup.get_text(separator=" ", strip=True)
-    if len(text) < 200:
-        full = BeautifulSoup(html, "lxml")
-        text = full.get_text(separator=" ", strip=True)
-    return _clean_text(text)
+    if not html or not html.strip():
+        return ""
+    bounded_html = html[:MAX_EXTRACTION_HTML_CHARS]
+
+    readability_stats: Dict[str, Any] = {
+        "text": "",
+        "length": 0,
+        "link_density": 1.0,
+        "effective_chars": 0,
+        "prose_chars": 0,
+        "has_h1": False,
+    }
+    readability_is_resource_only = False
+    try:
+        doc = Document(bounded_html)
+        summary_html = doc.summary()
+        summary_soup = _strip_boilerplate(BeautifulSoup(summary_html, "lxml"))
+        readability_is_resource_only = _looks_resource_only(summary_soup)
+        readability_stats = _candidate_text_stats(summary_soup)
+    except Exception:
+        pass
+
+    full_soup = _strip_boilerplate(BeautifulSoup(bounded_html, "lxml"))
+    primary_candidates = _collect_primary_candidates(full_soup)
+    primary_node_and_stats = _select_best_primary_candidate(primary_candidates, include_node=True)
+    is_semantic_primary = primary_node_and_stats is not None
+
+    if primary_node_and_stats is not None:
+        primary_node, primary_stats = primary_node_and_stats
+    else:
+        primary_node = full_soup.body or full_soup
+        primary_stats = _candidate_text_stats(primary_node)
+
+    primary_is_resource_only = _looks_resource_only(primary_node)
+
+    if not readability_stats["text"]:
+        return primary_stats["text"]
+    if not primary_stats["text"]:
+        return readability_stats["text"]
+
+    if readability_is_resource_only and not primary_is_resource_only:
+        return primary_stats["text"]
+
+    if readability_stats["length"] < 200:
+        if (
+            primary_stats["link_density"] <= 0.50
+            and primary_stats["length"] > readability_stats["length"]
+            and primary_stats["effective_chars"] >= readability_stats["effective_chars"]
+        ):
+            return primary_stats["text"]
+        if (
+            primary_stats["effective_chars"] == readability_stats["effective_chars"]
+            and primary_stats["has_h1"]
+            and not readability_stats["has_h1"]
+        ):
+            return primary_stats["text"]
+        if readability_stats["effective_chars"] >= primary_stats["effective_chars"]:
+            return readability_stats["text"]
+        return primary_stats["text"]
+
+    if is_semantic_primary:
+        if (
+            primary_stats["link_density"] <= 0.45
+            and primary_stats["effective_chars"] >= readability_stats["effective_chars"]
+            and primary_stats["length"] >= readability_stats["length"] + 80
+        ):
+            return primary_stats["text"]
+        if (
+            primary_stats["link_density"] <= 0.50
+            and primary_stats["has_h1"]
+            and not readability_stats["has_h1"]
+            and primary_stats["length"]
+            >= max(int(readability_stats["length"] * 1.25), readability_stats["length"] + 80)
+            and primary_stats["effective_chars"]
+            >= readability_stats["effective_chars"] + 60
+        ):
+            return primary_stats["text"]
+        if (
+            readability_stats["link_density"] > 0.50
+            and primary_stats["link_density"] <= 0.40
+            and primary_stats["effective_chars"] >= readability_stats["effective_chars"]
+        ):
+            return primary_stats["text"]
+    else:
+        if (
+            primary_stats["link_density"] <= 0.35
+            and primary_stats["prose_chars"]
+            >= max(
+                int(readability_stats["prose_chars"] * 1.6),
+                readability_stats["prose_chars"] + 300,
+            )
+            and primary_stats["effective_chars"]
+            >= max(
+                int(readability_stats["effective_chars"] * 1.5),
+                readability_stats["effective_chars"] + 250,
+            )
+        ):
+            return primary_stats["text"]
+
+    return readability_stats["text"]
+
+
+def _has_blocked_markers_or_noise(text: str) -> bool:
+    lowered = (text or "").lower()
+    replacement_chars = (text or "").count("\ufffd")
+    control_chars = sum(1 for ch in (text or "") if ord(ch) < 32 and ch not in "\n\r\t")
+    binary_noise = replacement_chars > 5 or control_chars > max(10, len(text or "") * 0.03)
+    return binary_noise or any(marker in lowered for marker in BOILERPLATE_MARKERS)
 
 
 def _looks_blocked(text: str) -> bool:
     if not text:
         return True
-    lowered = text.lower()
-    replacement_chars = text.count("\ufffd")
-    control_chars = sum(1 for ch in text if ord(ch) < 32 and ch not in "\n\r\t")
-    binary_noise = replacement_chars > 5 or control_chars > max(10, len(text) * 0.03)
-    return (
-        len(text) < 200
-        or binary_noise
-        or any(marker in lowered for marker in BOILERPLATE_MARKERS)
-    )
+    return len(text) < 200 or _has_blocked_markers_or_noise(text)
 
 
 def _fetch_html(url: str) -> Tuple[str, str, str]:
@@ -2672,6 +3308,7 @@ def extract_content_from_url(url: str) -> Dict[str, Any]:
         prefer_extracted = True
 
     html = ""
+    body_text = ""
     content_type = ""
     final_url = url
 
@@ -2716,6 +3353,13 @@ def extract_content_from_url(url: str) -> Dict[str, Any]:
         jina_text = _fetch_jina_text(url)
         if jina_text:
             text_content = jina_text
+        elif (
+            body_text
+            and len(body_text) >= 80
+            and len(body_text) > len(text_content)
+            and not _has_blocked_markers_or_noise(body_text)
+        ):
+            text_content = body_text
 
     if platform == "twitter" and not image_urls:
         image_urls.extend(_extract_twitter_media_from_jina(url))

@@ -1568,23 +1568,29 @@ _BOILERPLATE_ROLES = {
     "toolbar",
     "tablist",
 }
-_BOILERPLATE_ATTR_RE = re.compile(
+_STRICT_CHROME_ATTR_RE = re.compile(
     r"(?:^|[\s_-])(?:"
     r"(?:top|side|main|sub|primary|secondary|site|global|page)?[-_ ]?nav(?:bar|igation)?|"
     r"megamenu|submenu|menu|breadcrumb|breadcrumbs|"
-    r"site[-_ ]?header|global[-_ ]?header|page[-_ ]?header|masthead|"
-    r"site[-_ ]?footer|global[-_ ]?footer|page[-_ ]?footer|footer|"
+    r"site[-_ ]?header|global[-_ ]?header|masthead|"
+    r"site[-_ ]?footer|global[-_ ]?footer|footer|"
     r"sidebar|rail|cookie|cookies|consent|gdpr|"
     r"newsletter|subscribe|signup|sign[-_ ]?up|"
     r"social[-_ ]?share|share[-_ ]?bar|share[-_ ]?links|share[-_ ]?buttons|sharing|"
-    r"promo|promotion|sponsored|advertisement|ad[-_ ]?slot|ad[-_ ]?unit|ad[-_ ]?container|"
+    r"advertisement|ad[-_ ]?slot|ad[-_ ]?unit|ad[-_ ]?container|"
     r"outbrain|taboola|disqus|comments|comment[-_ ]?section|"
+    r"pagination|pager|skip[-_ ]?link|sr[-_ ]?only|screen[-_ ]?reader[-_ ]?text|"
+    r"visually[-_ ]?hidden|visuallyhidden"
+    r")(?:$|[\s_-])",
+    re.I,
+)
+_SOFT_BOILERPLATE_ATTR_RE = re.compile(
+    r"(?:^|[\s_-])(?:"
     r"related|recommended|explore[-_ ]?more|more[-_ ]?stories|keep[-_ ]?reading|"
     r"read[-_ ]?more|read[-_ ]?next|further[-_ ]?reading|"
     r"resources?[-_ ]?(?:block|panel|grid|cards?|list|links?|hub|module|box)|"
     r"featured[-_ ]?link[-_ ]?list|topic[-_ ]?cards?|"
-    r"pagination|pager|skip[-_ ]?link|sr[-_ ]?only|screen[-_ ]?reader[-_ ]?text|"
-    r"visually[-_ ]?hidden|visuallyhidden"
+    r"promo|promotion|sponsored"
     r")(?:$|[\s_-])",
     re.I,
 )
@@ -1596,7 +1602,7 @@ _BOILERPLATE_HEADING_RE = re.compile(
     r"you (?:may|might) also like|"
     r"explore more|"
     r"discover more(?:\s+(?:topics|stories|articles|pages)(?:\s+from\b.{0,40})?)?|"
-    r"latest (?:news|stories|articles|posts|updates)|"
+    r"latest (?:news|stories|articles|posts)|"
     r"more to explore|"
     r"more (?:stories|articles|news|topics|resources|links|from\b.{0,40}|on\b.{0,40})|"
     r"keep (?:reading|exploring)|"
@@ -1627,7 +1633,14 @@ _RESOURCE_CLASS_RE = re.compile(
 _RESOURCE_CTA_RE = re.compile(
     r"\b(?:explore|browse|download|view|watch|learn more|quick facts|"
     r"fact sheets?|posters?|galleries|toolkits?|pdfs?|educators?|related|"
-    r"image gallery|mission timelines?|interactive maps?)\b",
+    r"image gallery|mission timelines?|interactive maps?|curated collection|"
+    r"resources for)\b",
+    re.I,
+)
+_RESOURCE_COLLECTION_RE = re.compile(
+    r"\b(?:curated collection|resources for|explore\s+(?:a\s+)?(?:curated|posters|videos|fact sheets|images|guides|more)|"
+    r"browse\s+(?:archives|datasets|imagery|related|resources)|download\s+(?:educator|posters|pdfs?|fact sheets?)|"
+    r"educator toolkits?|fact sheets?|posters?|galleries)\b",
     re.I,
 )
 _HEADING_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6")
@@ -1683,7 +1696,7 @@ def _collect_protected_ids(soup: BeautifulSoup) -> set:
         markers.append(h1)
     for article in soup.find_all("article"):
         role = str(article.get("role") or "").strip().lower()
-        if role not in _BOILERPLATE_ROLES and not _BOILERPLATE_ATTR_RE.search(
+        if role not in _BOILERPLATE_ROLES and not _STRICT_CHROME_ATTR_RE.search(
             _element_attr_text(article)
         ):
             markers.append(article)
@@ -1740,6 +1753,53 @@ def _find_scope_info(node: Any, cap: int = 2000) -> Tuple[int, bool]:
     return total, scope.find("h1") is not None
 
 
+def _is_resource_collection_blurb(text: str) -> bool:
+    if not text or len(text) > 450:
+        return False
+    if re.search(r"\b\d+(?:\.\d+)?\s*(?:%|percent|metres?|meters?|km|miles?|people|years?)\b", text, re.I):
+        return False
+    return bool(_RESOURCE_COLLECTION_RE.search(text))
+
+
+def _has_substantive_prose(nodes: List[Any], is_resource_context: bool = False) -> bool:
+    """Return True when nodes contain substantive non-link factual prose."""
+    total_len = 0
+    link_len = 0
+    prose_text_parts: List[str] = []
+    for node in nodes:
+        if getattr(node, "attrs", None) is None:
+            continue
+        node_text = _clean_text(node.get_text(" ", strip=True))
+        if not node_text:
+            continue
+        total_len += len(node_text)
+        if getattr(node, "name", None) == "a":
+            link_len += len(node_text)
+        else:
+            for link in node.find_all("a"):
+                link_len += len(_clean_text(link.get_text(" ", strip=True)))
+        if getattr(node, "name", None) in {"p", "blockquote"}:
+            prose_text_parts.append(node_text)
+        elif hasattr(node, "find_all"):
+            for p in node.find_all(["p", "blockquote"]):
+                pt = _clean_text(p.get_text(" ", strip=True))
+                if pt:
+                    prose_text_parts.append(pt)
+    if total_len == 0:
+        return False
+    link_density = min(1.0, link_len / total_len)
+    if link_density >= 0.35:
+        return False
+    non_link_chars = total_len - min(total_len, link_len)
+    if non_link_chars < 80:
+        return False
+    joined_prose = _clean_text(" ".join(prose_text_parts))
+    if is_resource_context and _is_resource_collection_blurb(joined_prose or ""):
+        return False
+    has_sentence = bool(re.search(r"[.!?](?:\s|$)", joined_prose))
+    return (has_sentence and len(joined_prose) >= 60) or non_link_chars >= 140
+
+
 def _looks_resource_only(soup: BeautifulSoup) -> bool:
     headings = soup.find_all(_HEADING_TAGS, limit=MAX_BOILERPLATE_HEADINGS_CHECKED)
     if not headings or any(h.name == "h1" for h in headings):
@@ -1755,6 +1815,8 @@ def _looks_resource_only(soup: BeautifulSoup) -> bool:
         other is not first_heading and _heading_level(other) <= h_level
         for other in headings[1:]
     ):
+        return False
+    if _has_substantive_prose([soup], is_resource_context=is_resource):
         return False
     if is_explicit:
         return True
@@ -1808,6 +1870,8 @@ def _strip_boilerplate_headings(soup: BeautifulSoup, protected_ids: set) -> None
             curr = getattr(curr, "parent", None)
 
         if target_container is not None:
+            if _has_substantive_prose([target_container], is_resource_context=is_resource):
+                continue
             container_text = _clean_text(target_container.get_text(" ", strip=True))
             if is_explicit:
                 target_container.decompose()
@@ -1833,6 +1897,8 @@ def _strip_boilerplate_headings(soup: BeautifulSoup, protected_ids: set) -> None
                 break
             slice_nodes.append(sib)
 
+        if _has_substantive_prose(slice_nodes, is_resource_context=is_resource):
+            continue
         slice_text = _clean_text(
             " ".join(node.get_text(" ", strip=True) for node in slice_nodes)
         )
@@ -1900,26 +1966,15 @@ def _strip_boilerplate(soup: BeautifulSoup) -> BeautifulSoup:
     for el in soup.find_all(True):
         if el.attrs is None or el.name in {"html", "body", "main"} or id(el) in protected_ids:
             continue
-        if _BOILERPLATE_ATTR_RE.search(_element_attr_text(el)):
+        attr_text = _element_attr_text(el)
+        if _STRICT_CHROME_ATTR_RE.search(attr_text):
+            el.decompose()
+        elif _SOFT_BOILERPLATE_ATTR_RE.search(attr_text) and not _has_substantive_prose(
+            [el], is_resource_context=True
+        ):
             el.decompose()
 
     _strip_boilerplate_headings(soup, protected_ids)
-
-    # Remove pure link-list navigation/TOC clusters without substantive prose.
-    for el in soup.find_all(["ul", "ol"]):
-        if el.attrs is None or id(el) in protected_ids:
-            continue
-        if el.find("p") is not None:
-            continue
-        links = el.find_all("a")
-        if len(links) < 4:
-            continue
-        total_len = len(_clean_text(el.get_text(" ", strip=True)))
-        if total_len == 0:
-            continue
-        link_len = sum(len(_clean_text(link.get_text(" ", strip=True))) for link in links)
-        if link_len / total_len >= 0.85:
-            el.decompose()
 
     return soup
 
@@ -1959,7 +2014,7 @@ def _candidate_text_stats(node: Any, max_chars: int = MAX_TEXT_CHARS) -> Dict[st
 
     denom = max(1, total)
     link_density = min(1.0, link_chars / denom)
-    effective_chars = int(len(text) * (1.0 - min(link_density, 0.9)))
+    effective_chars = int(round(len(text) * (1.0 - min(link_density, 0.9))))
 
     prose_chars = 0
     for block in node.find_all(["p", "h1", "h2", "h3", "h4", "blockquote", "li", "dd"]):
@@ -2095,7 +2150,8 @@ def _extract_body_text(html: str) -> str:
     if readability_stats["length"] < 200:
         if (
             primary_stats["link_density"] <= 0.50
-            and primary_stats["effective_chars"] > readability_stats["effective_chars"]
+            and primary_stats["length"] > readability_stats["length"]
+            and primary_stats["effective_chars"] >= readability_stats["effective_chars"]
         ):
             return primary_stats["text"]
         if (
@@ -2110,6 +2166,12 @@ def _extract_body_text(html: str) -> str:
 
     if is_semantic_primary:
         if (
+            primary_stats["link_density"] <= 0.45
+            and primary_stats["effective_chars"] >= readability_stats["effective_chars"]
+            and primary_stats["length"] >= readability_stats["length"] + 80
+        ):
+            return primary_stats["text"]
+        if (
             primary_stats["link_density"] <= 0.50
             and primary_stats["has_h1"]
             and not readability_stats["has_h1"]
@@ -2117,17 +2179,6 @@ def _extract_body_text(html: str) -> str:
             >= max(int(readability_stats["length"] * 1.25), readability_stats["length"] + 80)
             and primary_stats["effective_chars"]
             >= readability_stats["effective_chars"] + 60
-        ):
-            return primary_stats["text"]
-        if (
-            primary_stats["link_density"] <= 0.50
-            and primary_stats["length"]
-            >= max(int(readability_stats["length"] * 1.35), readability_stats["length"] + 180)
-            and primary_stats["effective_chars"]
-            >= max(
-                int(readability_stats["effective_chars"] * 1.25),
-                readability_stats["effective_chars"] + 120,
-            )
         ):
             return primary_stats["text"]
         if (

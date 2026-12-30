@@ -1061,6 +1061,101 @@ class UrlExtractionTests(unittest.TestCase):
         ]:
             self.assertNotIn(boilerplate, extracted)
 
+    def test_latest_updates_heading_with_factual_prose_is_preserved(self):
+        html = """<!DOCTYPE html>
+        <html><head><title>Flood situation and response</title></head><body>
+          <nav><a href="/">Home</a><a href="/news">News</a></nav>
+          <main><article>
+            <h1>Flood situation and response</h1>
+            <p>Heavy monsoon rain continued across the eastern valley overnight, prompting emergency teams to monitor river gauges and prepare evacuation routes for low-lying neighborhoods.</p>
+            <section>
+              <h2>Latest Updates</h2>
+              <p>The river reached 7.2 metres on Tuesday. More than 4,000 residents were evacuated to five emergency shelters, according to district officials. Three roads were closed due to flooding.</p>
+            </section>
+            <section>
+              <h2>Response</h2>
+              <p>Engineers deployed mobile pumps along the main embankment and opened two relief kitchens for displaced families.</p>
+            </section>
+          </article></main>
+          <footer><p>Privacy Policy. Contact Us.</p></footer>
+        </body></html>"""
+
+        extracted = core._extract_body_text(html)
+        for expected in [
+            "Flood situation and response",
+            "Latest Updates",
+            "7.2 metres on Tuesday",
+            "More than 4,000 residents were evacuated to five emergency shelters",
+            "Three roads were closed due to flooding",
+            "Response",
+            "mobile pumps",
+        ]:
+            self.assertIn(expected, extracted)
+        self.assertNotIn("Privacy Policy", extracted)
+
+    def test_resource_list_class_with_substantive_natural_resources_prose_is_preserved(self):
+        html = """<!DOCTYPE html>
+        <html><head><title>Water sources and usage</title></head><body>
+          <nav><a href="/">Home</a></nav>
+          <main><article>
+            <h1>Water sources and usage</h1>
+            <p>A municipal review examined how the town balanced surface water, aquifers, and seasonal capture systems during the previous calendar year.</p>
+            <section class="resource-list">
+              <h2>Natural Resources</h2>
+              <p>In 2024 the river supplied 63 percent of the local water demand. Groundwater supplied 29 percent and harvested rainwater supplied the remaining 8 percent.</p>
+            </section>
+            <p>City planners said conservation upgrades reduced distribution losses across older pipelines.</p>
+          </article></main>
+          <footer><p>Terms of Use.</p></footer>
+        </body></html>"""
+
+        extracted = core._extract_body_text(html)
+        for expected in [
+            "Water sources and usage",
+            "Natural Resources",
+            "In 2024 the river supplied 63 percent",
+            "Groundwater supplied 29 percent",
+            "harvested rainwater supplied the remaining 8 percent",
+            "conservation upgrades reduced distribution losses",
+        ]:
+            self.assertIn(expected, extracted)
+        self.assertNotIn("Terms of Use", extracted)
+
+    def test_primary_factual_link_list_under_sources_is_preserved(self):
+        for intro in [
+            "Regional demographers published updated population estimates for four neighboring municipalities based on civil registration records and household surveys conducted earlier this year. Analysts noted that net migration and new residential housing accounted for the majority of observed growth across the metropolitan corridor.",
+            "Regional demographers published updated population estimates for four neighboring municipalities based on civil registration records and household surveys conducted earlier this year.",
+            "Updated population estimates for four municipalities follow.",
+        ]:
+            with self.subTest(intro_len=len(intro)):
+                html = f"""<!DOCTYPE html>
+                <html><head><title>Population estimates</title></head><body>
+                  <nav><a href="/">Home</a><a href="/data">Data</a></nav>
+                  <main><article>
+                    <h1>Population estimates</h1>
+                    <p>{intro}</p>
+                    <h2>Sources</h2>
+                    <ul>
+                      <li><a href="https://example.test/city-a">City A: 210,000 people</a></li>
+                      <li><a href="https://example.test/city-b">City B: 190,000 people</a></li>
+                      <li><a href="https://example.test/city-c">City C: 150,000 people</a></li>
+                      <li><a href="https://example.test/city-d">City D: 180,000 people</a></li>
+                    </ul>
+                  </article></main>
+                  <footer><p>Copyright Data Office.</p></footer>
+                </body></html>"""
+
+                extracted = core._extract_body_text(html)
+                for expected in [
+                    "Population estimates",
+                    "City A: 210,000 people",
+                    "City B: 190,000 people",
+                    "City C: 150,000 people",
+                    "City D: 180,000 people",
+                ]:
+                    self.assertIn(expected, extracted)
+                self.assertNotIn("Copyright Data Office", extracted)
+
 
 if __name__ == "__main__":
     unittest.main()

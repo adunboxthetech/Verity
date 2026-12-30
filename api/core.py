@@ -1630,13 +1630,6 @@ _RESOURCE_CLASS_RE = re.compile(
     r"(?:^|[\s_-])(?:resources?|cards?|related|promo|downloads?|links?)(?:$|[\s_-])",
     re.I,
 )
-_RESOURCE_CTA_RE = re.compile(
-    r"\b(?:explore|browse|download|view|watch|learn more|quick facts|"
-    r"fact sheets?|posters?|galleries|toolkits?|pdfs?|educators?|related|"
-    r"image gallery|mission timelines?|interactive maps?|curated collection|"
-    r"resources for)\b",
-    re.I,
-)
 _RESOURCE_COLLECTION_RE = re.compile(
     r"\b(?:curated collection|resources for|explore\s+(?:a\s+)?(?:curated|posters|videos|fact sheets|images|guides|more)|"
     r"browse\s+(?:archives|datasets|imagery|related|resources)|download\s+(?:educator|posters|pdfs?|fact sheets?)|"
@@ -1711,30 +1704,6 @@ def _collect_protected_ids(soup: BeautifulSoup) -> set:
     return protected
 
 
-def _has_resource_signals(nodes: List[Any], attr_hint: str, text: str) -> bool:
-    if attr_hint and _RESOURCE_CLASS_RE.search(attr_hint):
-        return True
-    link_count = 0
-    link_chars = 0
-    for node in nodes:
-        if getattr(node, "name", None) == "a":
-            link_count += 1
-            link_chars += len(_clean_text(node.get_text(" ", strip=True)))
-        elif hasattr(node, "find_all"):
-            for link in node.find_all("a"):
-                link_count += 1
-                link_chars += len(_clean_text(link.get_text(" ", strip=True)))
-                if link_count >= 2 and link_chars >= len(text) * 0.25:
-                    return True
-    if link_count >= 2:
-        return True
-    if text and (link_chars / max(1, len(text))) >= 0.25:
-        return True
-    if len(text) <= 450 and _RESOURCE_CTA_RE.search(text):
-        return True
-    return False
-
-
 def _find_scope_info(node: Any, cap: int = 2000) -> Tuple[int, bool]:
     scope = getattr(node, "parent", None)
     while scope is not None and getattr(scope, "name", None):
@@ -1761,43 +1730,49 @@ def _is_resource_collection_blurb(text: str) -> bool:
     return bool(_RESOURCE_COLLECTION_RE.search(text))
 
 
-def _has_substantive_prose(nodes: List[Any], is_resource_context: bool = False) -> bool:
-    """Return True when nodes contain substantive non-link factual prose."""
-    total_len = 0
+def _has_table(nodes: List[Any]) -> bool:
+    return any(
+        getattr(node, "attrs", None) is not None
+        and (
+            getattr(node, "name", None) == "table"
+            or (hasattr(node, "find") and node.find("table") is not None)
+        )
+        for node in nodes
+    )
+
+
+def _is_link_card_module(nodes: List[Any], text: str) -> bool:
+    """Return True only for link/card modules with multiple links and high link density."""
+    if not text:
+        return False
+    link_count = 0
     link_len = 0
-    prose_text_parts: List[str] = []
     for node in nodes:
         if getattr(node, "attrs", None) is None:
             continue
-        node_text = _clean_text(node.get_text(" ", strip=True))
-        if not node_text:
-            continue
-        total_len += len(node_text)
         if getattr(node, "name", None) == "a":
-            link_len += len(node_text)
-        else:
-            for link in node.find_all("a"):
-                link_len += len(_clean_text(link.get_text(" ", strip=True)))
-        if getattr(node, "name", None) in {"p", "blockquote"}:
-            prose_text_parts.append(node_text)
+            link_count += 1
+            link_len += len(_clean_text(node.get_text(" ", strip=True)))
         elif hasattr(node, "find_all"):
-            for p in node.find_all(["p", "blockquote"]):
-                pt = _clean_text(p.get_text(" ", strip=True))
-                if pt:
-                    prose_text_parts.append(pt)
-    if total_len == 0:
+            for link in node.find_all("a"):
+                link_count += 1
+                link_len += len(_clean_text(link.get_text(" ", strip=True)))
+    return link_count >= 2 and (link_len / max(1, len(text))) >= 0.55
+
+
+def _is_unmistakable_ancillary(
+    nodes: List[Any],
+    text: str,
+    is_resource_context: bool = False,
+) -> bool:
+    """Conservative ancillary filter: never drop tables or ordinary prose by tag/class/length."""
+    if _has_table(nodes):
         return False
-    link_density = min(1.0, link_len / total_len)
-    if link_density >= 0.35:
-        return False
-    non_link_chars = total_len - min(total_len, link_len)
-    if non_link_chars < 80:
-        return False
-    joined_prose = _clean_text(" ".join(prose_text_parts))
-    if is_resource_context and _is_resource_collection_blurb(joined_prose or ""):
-        return False
-    has_sentence = bool(re.search(r"[.!?](?:\s|$)", joined_prose))
-    return (has_sentence and len(joined_prose) >= 60) or non_link_chars >= 140
+    if _is_link_card_module(nodes, text):
+        return True
+    if is_resource_context and _is_resource_collection_blurb(text):
+        return True
+    return False
 
 
 def _looks_resource_only(soup: BeautifulSoup) -> bool:
@@ -1816,12 +1791,8 @@ def _looks_resource_only(soup: BeautifulSoup) -> bool:
         for other in headings[1:]
     ):
         return False
-    if _has_substantive_prose([soup], is_resource_context=is_resource):
-        return False
-    if is_explicit:
-        return True
     body_text = _clean_text(soup.get_text(" ", strip=True))
-    return _has_resource_signals([soup], _element_attr_text(first_heading), body_text)
+    return _is_unmistakable_ancillary([soup], body_text, is_resource_context=is_resource)
 
 
 def _has_enough_remaining_text(scope_len: int, scope_has_h1: bool, removed_len: int) -> bool:
@@ -1870,17 +1841,17 @@ def _strip_boilerplate_headings(soup: BeautifulSoup, protected_ids: set) -> None
             curr = getattr(curr, "parent", None)
 
         if target_container is not None:
-            if _has_substantive_prose([target_container], is_resource_context=is_resource):
-                continue
             container_text = _clean_text(target_container.get_text(" ", strip=True))
+            if not _is_unmistakable_ancillary(
+                [target_container], container_text, is_resource_context=is_resource
+            ):
+                continue
             if is_explicit:
                 target_container.decompose()
                 continue
-            attr_hint = _element_attr_text(target_container)
-            if _has_resource_signals([target_container], attr_hint, container_text):
-                scope_len, scope_has_h1 = _find_scope_info(target_container)
-                if _has_enough_remaining_text(scope_len, scope_has_h1, len(container_text)):
-                    target_container.decompose()
+            scope_len, scope_has_h1 = _find_scope_info(target_container)
+            if _has_enough_remaining_text(scope_len, scope_has_h1, len(container_text)):
+                target_container.decompose()
             continue
 
         # Flat layout fallback: remove this heading and its following siblings up to
@@ -1897,21 +1868,21 @@ def _strip_boilerplate_headings(soup: BeautifulSoup, protected_ids: set) -> None
                 break
             slice_nodes.append(sib)
 
-        if _has_substantive_prose(slice_nodes, is_resource_context=is_resource):
-            continue
         slice_text = _clean_text(
             " ".join(node.get_text(" ", strip=True) for node in slice_nodes)
         )
         if len(slice_text) > MAX_FLAT_BOILERPLATE_CHARS:
             continue
+        is_empty_heading = len(slice_nodes) == 1
+        if not is_empty_heading and not _is_unmistakable_ancillary(
+            slice_nodes, slice_text, is_resource_context=is_resource
+        ):
+            continue
         if is_explicit:
             for node in slice_nodes:
                 if node.attrs is not None:
                     node.decompose()
-        elif (
-            len(slice_nodes) == 1
-            or _has_resource_signals(slice_nodes, _element_attr_text(heading), slice_text)
-        ):
+        else:
             scope_len, scope_has_h1 = _find_scope_info(heading)
             if _has_enough_remaining_text(scope_len, scope_has_h1, len(slice_text)):
                 for node in slice_nodes:
@@ -1969,10 +1940,14 @@ def _strip_boilerplate(soup: BeautifulSoup) -> BeautifulSoup:
         attr_text = _element_attr_text(el)
         if _STRICT_CHROME_ATTR_RE.search(attr_text):
             el.decompose()
-        elif _SOFT_BOILERPLATE_ATTR_RE.search(attr_text) and not _has_substantive_prose(
-            [el], is_resource_context=True
-        ):
-            el.decompose()
+        elif _SOFT_BOILERPLATE_ATTR_RE.search(attr_text):
+            el_text = _clean_text(el.get_text(" ", strip=True))
+            if _is_unmistakable_ancillary(
+                [el],
+                el_text,
+                is_resource_context=bool(_RESOURCE_CLASS_RE.search(attr_text)),
+            ):
+                el.decompose()
 
     _strip_boilerplate_headings(soup, protected_ids)
 

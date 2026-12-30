@@ -1018,8 +1018,8 @@ class UrlExtractionTests(unittest.TestCase):
               </div>
               <div class="featured-link-list">
                 <h2>Learn More</h2>
-                <h2>For Kids: All About Neptune</h2>
-                <a href="/kids/">Read more</a>
+                <a href="/kids/">For Kids: All About Neptune</a>
+                <a href="/photojournal/">NASA Photojournal: Neptune</a>
               </div>
               <div class="topic-cards">
                 <div class="grid-container">
@@ -1029,7 +1029,8 @@ class UrlExtractionTests(unittest.TestCase):
                       <h2>Discover More Topics From NASA</h2>
                     </div>
                   </div>
-                  <h3>Solar System Exploration</h3>
+                  <a href="/solar-system/">Solar System Exploration</a>
+                  <a href="/uranus/">Uranus</a>
                 </div>
               </div>
             </article>
@@ -1155,6 +1156,83 @@ class UrlExtractionTests(unittest.TestCase):
                 ]:
                     self.assertIn(expected, extracted)
                 self.assertNotIn("Copyright Data Office", extracted)
+
+    def test_short_factual_sentence_under_latest_news_heading_is_preserved(self):
+        html = """<!DOCTYPE html>
+        <html><head><title>District report</title></head><body>
+          <nav><a href="/">Home</a></nav>
+          <main><article>
+            <h1>District report</h1>
+            <p>Local authorities continued monitoring river gauges, drainage channels, and emergency shelter readiness throughout the district after heavy rainfall created localized flooding risks overnight today.</p>
+            <section>
+              <h2>Latest News</h2>
+              <p>The council approved the plan by 9 votes to 3.</p>
+            </section>
+            <p>The district emergency office advised residents to follow official alerts and avoid low-lying roads until further notice.</p>
+          </article></main>
+          <footer><p>Privacy Policy.</p></footer>
+        </body></html>"""
+
+        extracted = core._extract_body_text(html)
+        for expected in [
+            "District report",
+            "Latest News",
+            "The council approved the plan by 9 votes to 3.",
+            "district emergency office advised residents",
+        ]:
+            self.assertIn(expected, extracted)
+        self.assertNotIn("Privacy Policy", extracted)
+
+    def test_table_under_resource_list_and_natural_resources_is_preserved(self):
+        html = """<!DOCTYPE html>
+        <html><head><title>District report</title></head><body>
+          <nav><a href="/">Home</a></nav>
+          <main><article>
+            <h1>District report</h1>
+            <p>Local authorities continued monitoring river gauges, drainage channels, and emergency shelter readiness throughout the district after heavy rainfall created localized flooding risks overnight today.</p>
+            <section class="resource-list">
+              <h2>Natural Resources</h2>
+              <table>
+                <tr><td>Groundwater</td><td>29 percent</td></tr>
+                <tr><td>Surface water</td><td>63 percent</td></tr>
+              </table>
+            </section>
+            <p>The district emergency office advised residents to follow official alerts and avoid low-lying roads until further notice.</p>
+          </article></main>
+          <footer><p>Terms of Use.</p></footer>
+        </body></html>"""
+
+        extracted = core._extract_body_text(html)
+        for expected in [
+            "District report",
+            "Natural Resources",
+            "Groundwater",
+            "29 percent",
+            "Surface water",
+            "63 percent",
+            "district emergency office advised residents",
+        ]:
+            self.assertIn(expected, extracted)
+        self.assertNotIn("Terms of Use", extracted)
+
+    def test_plain_list_under_latest_news_heading_is_preserved(self):
+        html = """<!DOCTYPE html>
+        <html><body><main><article>
+          <h1>District report</h1>
+          <p>Local authorities continued monitoring river gauges, drainage channels, and emergency shelter readiness throughout the district after heavy rainfall created localized flooding risks overnight today.</p>
+          <section>
+            <h2>Latest News</h2>
+            <ul>
+              <li>North bridge reopened at 06:00.</li>
+              <li>Power restored to 1,200 homes.</li>
+            </ul>
+          </section>
+          <p>The district emergency office advised residents to follow official alerts and avoid low-lying roads until further notice.</p>
+        </article></main></body></html>"""
+
+        extracted = core._extract_body_text(html)
+        self.assertIn("North bridge reopened at 06:00.", extracted)
+        self.assertIn("Power restored to 1,200 homes.", extracted)
 
 
 if __name__ == "__main__":
